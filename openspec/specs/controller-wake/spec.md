@@ -28,15 +28,19 @@ The system SHALL inhibit controller wake triggers for a defined cooldown duratio
 - **THEN** the system ignores the wake signal and remains in STATE_OFF
 
 ### Requirement: Classic Bluetooth Host Impersonation
-The system SHALL run page listening under the host PC's adapter MAC address and reject incoming connection requests on Classic Bluetooth targets while in STATE_OFF, requesting the remote device name on incoming connection requests only while interactive controller pairing listener mode is active, and SHALL completely disable and de-initialize the Bluetooth controller while the host is booting or powered on.
+The system SHALL run dual-mode Bluetooth (Classic BR/EDR page listening + BLE passive scanning) under the host PC's Public adapter MAC address on ESP32 targets while in STATE_OFF, rejecting incoming BR/EDR connection requests without link authentication, requesting the remote device name on incoming BR/EDR connection requests only while interactive controller pairing listener mode is active, passively scanning for BLE advertisements (detecting bound controller MACs in normal wake mode and `ADV_DIRECT_IND` directed to the host MAC or gamepad-appearance advertisements in interactive pairing listener mode), and SHALL completely disable and de-initialize the Bluetooth controller while the host is booting or powered on.
 
 #### Scenario: Controller pages the host adapter
-- **WHEN** a paired controller attempts a connection to the host adapter MAC while the machine is in STATE_OFF in normal mode
+- **WHEN** a paired controller attempts a BR/EDR connection to the host adapter MAC while the machine is in STATE_OFF in normal mode
 - **THEN** the system checks if the sender MAC matches any bound controller, marks presence if matched, immediately rejects the HCI connection request without link authentication or remote name request, and powers on the machine if matched
 
-#### Scenario: Controller pages during active pairing listener
-- **WHEN** a controller attempts a connection to the host adapter MAC while interactive controller pairing listener mode is active in setup mode
-- **THEN** the system records the incoming controller details, requests the remote device name if not yet cached, and immediately rejects the HCI connection request without powering on the machine
+#### Scenario: Bound controller sends BLE advertisement while machine is off
+- **WHEN** a bound controller broadcasts any BLE advertisement (including `ADV_DIRECT_IND` directed to the host adapter MAC) while the machine is in STATE_OFF in normal mode
+- **THEN** the system matches the advertiser MAC against the bound controllers list, marks presence without issuing any BLE connection or BR/EDR remote name request, and powers on the machine
+
+#### Scenario: Controller pages or sends BLE advertisement during active pairing listener
+- **WHEN** a controller attempts a BR/EDR connection to the host adapter MAC, or broadcasts a BLE `ADV_DIRECT_IND` directed to the host adapter MAC or a BLE gamepad-appearance advertisement, while interactive controller pairing listener mode is active in setup mode
+- **THEN** the system records the incoming controller details, requests the remote device name for BR/EDR requests if not yet cached, immediately rejects any BR/EDR HCI connection request without powering on the machine, and does not issue BR/EDR name requests for BLE advertisements
 
 #### Scenario: System transitions out of STATE_OFF
 - **WHEN** the system leaves STATE_OFF into STATE_BOOTING or STATE_ON

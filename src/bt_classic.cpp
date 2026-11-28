@@ -14,6 +14,7 @@ extern "C" bool btInUse() {
 }
 
 // ---- HCI opcodes (OGF<<10 | OCF) -------------------------------------------
+static const uint16_t OP_SET_EVENT_MASK      = 0x0C01;
 static const uint16_t OP_RESET               = 0x0C03;
 static const uint16_t OP_WRITE_LOCAL_NAME    = 0x0C13;
 static const uint16_t OP_WRITE_PAGE_TIMEOUT  = 0x0C18;
@@ -29,9 +30,13 @@ static const uint16_t OP_INQUIRY             = 0x0401;
 static const uint16_t OP_REJECT_CONN_REQ     = 0x040A;
 static const uint16_t OP_REMOTE_NAME_REQ     = 0x0419;
 static const uint16_t OP_READ_BD_ADDR        = 0x1009;
+static const uint16_t OP_LE_SET_EVENT_MASK   = 0x2001;
+static const uint16_t OP_LE_SET_SCAN_PARAMS  = 0x200B;
+static const uint16_t OP_LE_SET_SCAN_ENABLE  = 0x200C;
 
 static const char *hciOpName(uint16_t op) {
   switch (op) {
+    case OP_SET_EVENT_MASK:      return "Set_Event_Mask";
     case OP_RESET:               return "Reset";
     case OP_WRITE_LOCAL_NAME:    return "Write_Local_Name";
     case OP_WRITE_PAGE_TIMEOUT:  return "Write_Page_Timeout";
@@ -47,6 +52,9 @@ static const char *hciOpName(uint16_t op) {
     case OP_INQUIRY:             return "Inquiry";
     case OP_REJECT_CONN_REQ:     return "Reject_Conn_Req";
     case OP_REMOTE_NAME_REQ:     return "Remote_Name_Req";
+    case OP_LE_SET_EVENT_MASK:   return "LE_Set_Event_Mask";
+    case OP_LE_SET_SCAN_PARAMS:  return "LE_Set_Scan_Params";
+    case OP_LE_SET_SCAN_ENABLE:  return "LE_Set_Scan_Enable";
     default:                     return "Unknown_Op";
   }
 }
@@ -72,6 +80,11 @@ static const uint8_t EVT_CMD_COMPLETE       = 0x0E;
 static const uint8_t EVT_CMD_STATUS         = 0x0F;
 static const uint8_t EVT_INQUIRY_RSSI       = 0x22;
 static const uint8_t EVT_EXT_INQUIRY        = 0x2F;
+static const uint8_t EVT_LE_META            = 0x3E;
+
+static const uint8_t LE_SUBEVT_ADV_REPORT     = 0x02;
+static const uint8_t LE_SUBEVT_DIR_ADV_REPORT = 0x0B;
+static const uint8_t LE_ADV_DIRECT_IND        = 0x01;
 
 static const uint8_t REJECT_UNACCEPTABLE_ADDR = 0x0F;
 
@@ -83,7 +96,7 @@ struct Cmd {
   uint8_t  buf[4 + 248];
   uint16_t len;
 };
-static const int QLEN = 24;
+static const int QLEN = 32;
 static Cmd           queue[QLEN];
 static int           qHead = 0, qCount = 0;
 static portMUX_TYPE  qMux = portMUX_INITIALIZER_UNLOCKED;
@@ -92,8 +105,11 @@ static volatile bool          cmdPending   = false;
 static volatile unsigned long cmdSentAt    = 0;
 static const unsigned long    CMD_TIMEOUT_MS = 1000;
 
-static bool   btUp = false;
-static String currentHostMac;
+static bool          btUp = false;
+static String        currentHostMac;
+static uint8_t       currentHostMacLe[6] = {0};
+static bool          leEvtMaskRetried = false;
+static unsigned long lastBleLogMs = 0;
 
 static bool enqueue(uint16_t op, const uint8_t *params, uint8_t plen) {
   bool ok = false;
@@ -253,6 +269,83 @@ static void handleInquiryEntry(const uint8_t *e, const uint8_t *eir, int eirLen)
   recordDevice(e, name, rssi, cod, false);
 }
 
+static bool adHasGamepadAppearance(const uint8_t *ad, int len) {
+  int i = 0;
+  while (i < len) {
+    uint8_t l = ad[i];
+    if (l == 0 || i + 1 + l > len) break;
+    uint8_t type = ad[i + 1];
+    if (type == 0x19 && l >= 3) {
+      uint16_t appearance = ad[i + 2] | (ad[i + 3] << 8);
+      if (appearance == 0x03C4 || appearance == 0x03C3) {
+        return true;
+      }
+    }
+    i += 1 + l;
+  }
+  return false;
+}
+
+static void handleBleAdv(const uint8_t *addrLe, bool isDirected,
+                         const uint8_t *adData, int adLen, int rssi) {
+  char fromAddr[18];
+  leToStr(addrLe, fromAddr);
+  char name[33] = {0};
+  if (adData && adLen > 0) {
+    eirName(adData, adLen, name, sizeof(name));
+  }
+  bool isGamepadAd = (!isDirected && adData && adLen > 0)
+                         ? adHasGamepadAppearance(adData, adLen)
+                         : false;
+
+  bool isWake = false;
+  bool shouldListen = false;
+
+  portENTER_CRITICAL(&stMux);
+  if (!listenerActive) {
+    for (int i = 0; i < wakeAddrCount; i++) {
+      if (memcmp(addrLe, wakeAddrs[i], 6) == 0) {
+        wakeLastSeen = millis();
+        wakeSeenEver = true;
+        isWake = true;
+        break;
+      }
+    }
+  } else if (isDirected || isGamepadAd) {
+    if (!listenerResult.detected || strcmp(listenerResult.addr, fromAddr) == 0) {
+      shouldListen = true;
+      listenerResult.detected = true;
+      strncpy(listenerResult.addr, fromAddr, sizeof(listenerResult.addr) - 1);
+      listenerResult.addr[sizeof(listenerResult.addr) - 1] = 0;
+      listenerResult.cod = 0;
+      if (name[0]) {
+        strncpy(listenerResult.name, name, sizeof(listenerResult.name) - 1);
+        listenerResult.name[sizeof(listenerResult.name) - 1] = 0;
+      } else if (listenerResult.name[0] == 0) {
+        for (int i = 0; i < MAX_DEVS; i++) {
+          if (devs[i].used && strcmp(devs[i].addr, fromAddr) == 0 && devs[i].name[0]) {
+            strncpy(listenerResult.name, devs[i].name, sizeof(listenerResult.name) - 1);
+            listenerResult.name[sizeof(listenerResult.name) - 1] = 0;
+            break;
+          }
+        }
+      }
+    }
+  }
+  portEXIT_CRITICAL(&stMux);
+
+  if (isDirected || isWake || shouldListen) {
+    recordDevice(addrLe, name, rssi, 0, isDirected);
+    unsigned long now = millis();
+    if (lastBleLogMs == 0 || (now - lastBleLogMs) >= 1000) {
+      lastBleLogMs = now;
+      Serial.printf("[BT  ] BLE %s from %s (rssi=%d, wake match: %s)\n",
+                    isDirected ? "ADV_DIRECT_IND" : "ADV",
+                    fromAddr, rssi, isWake ? "YES" : "NO");
+    }
+  }
+}
+
 static int onHostRecv(uint8_t *data, uint16_t len) {
   if (len < 3 || data[0] != 0x04) return 0;  // HCI event packets only
   uint8_t code = data[1];
@@ -275,6 +368,11 @@ static int onHostRecv(uint8_t *data, uint16_t len) {
             uint8_t stdType = 0x00;
             enqueue(OP_WRITE_PAGE_SCAN_TYPE, &stdType, 1);
             enqueue(OP_READ_PAGE_SCAN_TYPE, nullptr, 0);
+          } else if (op == OP_LE_SET_EVENT_MASK && !leEvtMaskRetried) {
+            leEvtMaskRetried = true;
+            Serial.println("[BT  ] Extended LE event mask rejected; falling back to BT 4.0 LE mask");
+            uint8_t leMask[8] = {0x1F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+            enqueue(OP_LE_SET_EVENT_MASK, leMask, sizeof(leMask));
           }
         } else {
           if (op == OP_READ_BD_ADDR && plen >= 10) {
@@ -296,6 +394,8 @@ static int onHostRecv(uint8_t *data, uint16_t len) {
             uint8_t se = p[4];
             Serial.printf("[BT  ] Active scan enable: 0x%02X (page_scan=%s, inq_scan=%s)\n",
                           se, (se & 0x02) ? "ON" : "OFF", (se & 0x01) ? "ON" : "OFF");
+          } else if (op == OP_LE_SET_SCAN_ENABLE) {
+            Serial.printf("[BT  ] Active BLE passive scan: %s\n", connectable ? "ON" : "OFF");
           }
         }
       }
@@ -407,6 +507,41 @@ static int onHostRecv(uint8_t *data, uint16_t len) {
       break;
 
 
+    case EVT_LE_META: {
+      if (plen < 2) break;
+      uint8_t subevent = p[0];
+      if (subevent == LE_SUBEVT_ADV_REPORT) {
+        uint8_t numReports = p[1];
+        int off = 2;
+        for (uint8_t r = 0; r < numReports; r++) {
+          if (off + 10 > plen) break;
+          uint8_t evtType = p[off];
+          const uint8_t *addrLe = &p[off + 2];
+          uint8_t dlen = p[off + 8];
+          if (off + 10 + dlen > plen) break;
+          const uint8_t *adData = &p[off + 9];
+          int rssi = (int8_t)p[off + 9 + dlen];
+          handleBleAdv(addrLe, evtType == LE_ADV_DIRECT_IND, adData, dlen, rssi);
+          off += 10 + dlen;
+        }
+      } else if (subevent == LE_SUBEVT_DIR_ADV_REPORT) {
+        uint8_t numReports = p[1];
+        int off = 2;
+        for (uint8_t r = 0; r < numReports; r++) {
+          if (off + 16 > plen) break;
+          const uint8_t *addrLe = &p[off + 2];
+          uint8_t directAddrType = p[off + 8];
+          const uint8_t *directAddrLe = &p[off + 9];
+          int rssi = (int8_t)p[off + 15];
+          bool directedToUs = (directAddrType == 0x00 || directAddrType == 0x02) &&
+                              (memcmp(directAddrLe, currentHostMacLe, 6) == 0);
+          handleBleAdv(addrLe, directedToUs, nullptr, 0, rssi);
+          off += 16;
+        }
+      }
+      break;
+    }
+
     default:
       Serial.printf("[BT  ] Unhandled HCI event: 0x%02X (plen=%u)\n", code, plen);
       break;
@@ -420,6 +555,9 @@ static const esp_vhci_host_callback_t vhciCb = {onSendAvailable, onHostRecv};
 
 // ---- Public API -------------------------------------------------------------
 static void queueInit() {
+  uint8_t evtMask[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x1F, 0x00, 0x20};  // default + bit 61 (LE Meta Event)
+  uint8_t leEvtMask[8] = {0x1F, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};  // bits 0..4 + bit 10 (LE Direct Adv Report)
+
   uint8_t name[248] = {0};
   strncpy((char *)name, BT_LOCAL_NAME, sizeof(name) - 1);
   uint8_t cod[3] = {(uint8_t)(BT_COD & 0xFF), (uint8_t)((BT_COD >> 8) & 0xFF),
@@ -431,12 +569,19 @@ static void queueInit() {
   uint8_t pageScanType = 0x01;  // Interlaced scan (dual-train frequency listening)
   uint8_t inqMode = 0x02;       // extended inquiry results
 
+  // BLE passive scan: interval = 100 ms (0x00A0 = 160 slots), window = 25 ms (0x0028 = 40 slots),
+  // own address type = Public (0x00), filter policy = accept all (0x00).
+  uint8_t leScanParams[7] = {0x00, 0xA0, 0x00, 0x28, 0x00, 0x00, 0x00};
+
   enqueue(OP_RESET, nullptr, 0);
+  enqueue(OP_SET_EVENT_MASK, evtMask, sizeof(evtMask));
+  enqueue(OP_LE_SET_EVENT_MASK, leEvtMask, sizeof(leEvtMask));
   enqueue(OP_WRITE_LOCAL_NAME, name, sizeof(name));
   enqueue(OP_WRITE_COD, cod, sizeof(cod));
   enqueue(OP_WRITE_PAGE_SCAN_ACT, psa, sizeof(psa));
   enqueue(OP_WRITE_PAGE_SCAN_TYPE, &pageScanType, 1);
   enqueue(OP_WRITE_INQUIRY_MODE, &inqMode, 1);
+  enqueue(OP_LE_SET_SCAN_PARAMS, leScanParams, sizeof(leScanParams));
 
   // Read back actual settings to verify in logs:
   enqueue(OP_READ_BD_ADDR, nullptr, 0);
@@ -455,16 +600,14 @@ bool btBegin(const String &hostMac) {
     }
     return btRestart(hostMac);
   }
-  static bool memReleased = false;
-  if (!memReleased) {
-    esp_bt_controller_mem_release(ESP_BT_MODE_BLE);  // Classic only
-    memReleased = true;
-  }
 
   currentHostMac = hostMac;
 
   uint8_t mac[6];
   parseMac(hostMac, mac);
+  for (int i = 0; i < 6; i++) {
+    currentHostMacLe[i] = mac[5 - i];
+  }
   esp_err_t err = esp_iface_mac_addr_set(mac, ESP_MAC_BT);
   if (err != ESP_OK) {
     Serial.printf("[BT  ] esp_iface_mac_addr_set failed: %d\n", err);
@@ -472,7 +615,7 @@ bool btBegin(const String &hostMac) {
   }
 
   esp_bt_controller_config_t cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
-  cfg.mode = ESP_BT_MODE_CLASSIC_BT;
+  cfg.mode = ESP_BT_MODE_BTDM;
 
   esp_bt_controller_status_t status = esp_bt_controller_get_status();
   if (status == ESP_BT_CONTROLLER_STATUS_IDLE) {
@@ -493,7 +636,7 @@ bool btBegin(const String &hostMac) {
 
   status = esp_bt_controller_get_status();
   if (status == ESP_BT_CONTROLLER_STATUS_INITED) {
-    err = esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT);
+    err = esp_bt_controller_enable(ESP_BT_MODE_BTDM);
     if (err != ESP_OK) {
       Serial.printf("[BT  ] esp_bt_controller_enable failed: %d\n", err);
       return false;
@@ -521,10 +664,12 @@ bool btBegin(const String &hostMac) {
   connectable = false;
   inquiryActive = false;
   namePending = false;
+  leEvtMaskRetried = false;
+  lastBleLogMs = 0;
   nextInquiryAt = millis();
   btUp = true;
   queueInit();
-  Serial.printf("[BT  ] up, impersonating host %s\n", hostMac.c_str());
+  Serial.printf("[BT  ] up (dual-mode BR/EDR+BLE), impersonating host %s\n", hostMac.c_str());
   return true;
 }
 
@@ -556,7 +701,9 @@ void btSetConnectable(bool on) {
   uint8_t v = on ? 0x02 : 0x00;  // page scan only; never discoverable
   enqueue(OP_WRITE_SCAN_ENABLE, &v, 1);
   enqueue(OP_READ_SCAN_ENABLE, nullptr, 0);
-  Serial.printf("[BT  ] page scan requested: %s\n", on ? "ON" : "OFF");
+  uint8_t leScan[2] = {(uint8_t)(on ? 0x01 : 0x00), 0x00};  // filter duplicates OFF
+  enqueue(OP_LE_SET_SCAN_ENABLE, leScan, sizeof(leScan));
+  Serial.printf("[BT  ] page scan + BLE passive scan requested: %s\n", on ? "ON" : "OFF");
 }
 
 void btSetWakeAddrs(const std::vector<String> &addrs) {
@@ -644,9 +791,13 @@ String btResolveHeuristicName(const char *mac, uint32_t cod) {
 
   // Microsoft OUIs
   if (prefix == "5c:ba:37" || prefix == "7c:ed:8d" || prefix == "98:5f:d3" ||
-      prefix == "28:18:78" || prefix == "e4:17:d8" || prefix == "00:50:f2" ||
-      prefix == "dc:97:ba") {
+      prefix == "28:18:78" || prefix == "00:50:f2" || prefix == "dc:97:ba") {
     return "Xbox Wireless Controller";
+  }
+
+  // 8BitDo OUIs
+  if (prefix == "e4:17:d8") {
+    return "8BitDo Controller";
   }
 
   // Nintendo OUIs

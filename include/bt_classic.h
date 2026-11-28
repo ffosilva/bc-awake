@@ -4,28 +4,31 @@
 #include <vector>
 
 
-// Raw-HCI (VHCI) Classic Bluetooth layer. There is no Bluedroid host stack: the
-// ESP32 never accepts a link. It only
-//   * impersonates the BC250's Bluetooth adapter (same BD_ADDR) while the machine
-//     is OFF, rejecting every incoming Connection_Request. A request from any
-//     bound controller counts as "controller present" (wake). Rejecting before
-//     any link/authentication exists leaves the controller's pairing untouched.
-//   * (portal only) runs interactive page listening and periodic Inquiry.
+// Raw-HCI (VHCI) Dual-Mode Bluetooth layer (Classic BR/EDR + BLE passive scan).
+// There is no Bluedroid host stack: the ESP32 never accepts a link. It only
+//   * impersonates the BC250's Bluetooth adapter (same Public BD_ADDR) while
+//     the machine is OFF, rejecting every incoming BR/EDR Connection_Request
+//     and passively listening for BLE advertisements (including ADV_DIRECT_IND
+//     directed at the host BD_ADDR). Detection of any bound controller counts as
+//     "controller present" (wake). Rejecting before any link/authentication
+//     exists leaves the controller's pairing untouched.
+//   * (portal only) runs interactive page/BLE listening and periodic Inquiry.
 
 // Validate a "aa:bb:cc:dd:ee:ff" style address (case-insensitive).
 bool btValidMac(const String &mac);
 
-// Set the BT MAC to hostMac, bring up the controller (Classic only) and run the
-// HCI init sequence. The radio starts non-connectable. Returns false on failure.
+// Set the BT MAC to hostMac, bring up the controller in Dual-Mode (BR/EDR +
+// BLE) and run the HCI init sequence. The radio starts non-connectable. Returns
+// false on failure.
 bool btBegin(const String &hostMac);
 
 // Re-initialise with a different host MAC (portal: host MAC changed).
 bool btRestart(const String &hostMac);
 
-// Completely disables and de-initializes the Classic Bluetooth controller.
+// Completely disables and de-initializes the Bluetooth controller.
 void btEnd();
 
-// Page scan on/off. Only meaningful after btBegin().
+// Page scan + BLE passive scan on/off. Only meaningful after btBegin().
 void btSetConnectable(bool on);
 
 // Drives the HCI command queue and the discovery duty cycle. Call from loop().

@@ -33,7 +33,7 @@ Supports multiple targets from the same repository:
 - **Graceful shutdown** (optional): wire the motherboard's `PWR_BTN#` header to the ESP32 and the button (and a portal "Shut down" action) acts like the real power button — see [Graceful shutdown](#graceful-shutdown-optional).
 - **Boot watchdog**: if the board doesn't come up within 10 s, the PSU is released.
 - **Bluetooth controller wake** (optional):
-  - **Classic Bluetooth (BR/EDR)** on ESP32 / ESP32-CAM (PS4/PS5, Xbox, Switch Pro, 8BitDo in Classic mode).
+  - **Dual-Mode Bluetooth (BR/EDR + BLE passive scan)** on ESP32 / ESP32-CAM (PS4/PS5, Xbox, Switch Pro, and BLE controllers such as 8BitDo N64 Switch / BLE gamepads).
   - **BLE advertisement wake** on ESP32-C3 (controllers operating in BLE mode).
 - **Wake-on-LAN (WOL) over Wi-Fi** (optional): wake the BC250 from Moonlight, Steam Link, or mobile WOL apps targeting your PC's Ethernet MAC address.
 - **WiFi setup portal**: configure bound controllers and Wake-on-LAN settings from a phone — no reflashing.
@@ -99,17 +99,16 @@ never drives it high. Wiring details: [docs/pinout.md](docs/pinout.md).
 
 ## Bluetooth controller wake
 
-This uses **classic Bluetooth (BR/EDR)**, the kind used by most gamepads when paired to
-a PC (DualShock 4 / DualSense, Xbox Wireless, 8BitDo, Nintendo Switch Pro Controller / Joy-Con).
+ESP32 and ESP32-CAM targets run **Dual-Mode Bluetooth** (Classic BR/EDR page listening + BLE passive scanning) under the BC250's Bluetooth adapter address, supporting both Classic gamepads (DualShock 4 / DualSense, Xbox Wireless, Nintendo Switch Pro Controller / Joy-Con) and BLE gamepads (such as 8BitDo controllers in BLE/Switch mode, including the 8BitDo N64 Switch controller).
 
-A powered-on, paired classic controller doesn't advertise; it *pages* its bonded host.
+A powered-on, paired controller either *pages* its bonded host over Classic Bluetooth or broadcasts BLE advertisements (such as `ADV_DIRECT_IND` directed at the host adapter address).
 While the machine is **off**, the ESP32 takes on the BC250's Bluetooth adapter address
-and runs **continuous, interlaced page listening**:
+and runs **continuous, interlaced page listening** alongside **BLE passive scanning**:
 
-1. You turn on the controller (e.g. press the **HOME button** on a Switch controller, or
-   power button on an 8BitDo/Xbox/PS controller) → the controller pages its host.
-2. The ESP32 catches the page and **rejects** the connection (no link, no authentication,
-   so the controller's pairing with the BC250 is never touched) but counts it as
+1. You turn on the controller (e.g. press the **HOME** or **START** button on a Switch / 8BitDo controller, or
+   power button on a PS/Xbox controller) → the controller pages its host or sends BLE advertisements.
+2. The ESP32 catches the Classic page (and **rejects** the connection without link/authentication,
+   so the controller's pairing with the BC250 is never touched) or receives the BLE advertisement passively, counts it as
    "controller present", and powers the machine on.
 3. Once the machine is powering on, the ESP32 goes silent (stops answering pages). The
    controller's next attempt reaches the real BC250 adapter and connects normally.
