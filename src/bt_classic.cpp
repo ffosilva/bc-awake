@@ -169,6 +169,10 @@ static volatile unsigned long wakeLastSeen = 0;
 static BtListenerResult listenerResult = {false, "", "", 0};
 static volatile bool    listenerActive = false;
 
+static const unsigned long BLE_DIRECT_REARM_MS = 1000;
+static bool                bleRearmPending     = false;
+static unsigned long       bleRearmAt          = 0;
+static int                 bleSilentScanAcks   = 0;
 
 static bool          connectable = false;      // requested page-scan state
 
@@ -332,6 +336,10 @@ static void handleBleAdv(const uint8_t *addrLe, bool isDirected,
       }
     }
   }
+  if (isDirected && !bleRearmPending) {
+    bleRearmPending = true;
+    bleRearmAt = millis() + BLE_DIRECT_REARM_MS;
+  }
   portEXIT_CRITICAL(&stMux);
 
   if (isDirected || isWake || shouldListen) {
@@ -373,6 +381,10 @@ static int onHostRecv(uint8_t *data, uint16_t len) {
             Serial.println("[BT  ] Extended LE event mask rejected; falling back to BT 4.0 LE mask");
             uint8_t leMask[8] = {0x1F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
             enqueue(OP_LE_SET_EVENT_MASK, leMask, sizeof(leMask));
+          } else if (op == OP_LE_SET_SCAN_ENABLE) {
+            portENTER_CRITICAL(&stMux);
+            if (bleSilentScanAcks > 0) bleSilentScanAcks--;
+            portEXIT_CRITICAL(&stMux);
           }
         } else {
           if (op == OP_READ_BD_ADDR && plen >= 10) {
@@ -395,7 +407,16 @@ static int onHostRecv(uint8_t *data, uint16_t len) {
             Serial.printf("[BT  ] Active scan enable: 0x%02X (page_scan=%s, inq_scan=%s)\n",
                           se, (se & 0x02) ? "ON" : "OFF", (se & 0x01) ? "ON" : "OFF");
           } else if (op == OP_LE_SET_SCAN_ENABLE) {
-            Serial.printf("[BT  ] Active BLE passive scan: %s\n", connectable ? "ON" : "OFF");
+            bool silent = false;
+            portENTER_CRITICAL(&stMux);
+            if (bleSilentScanAcks > 0) {
+              bleSilentScanAcks--;
+              silent = true;
+            }
+            portEXIT_CRITICAL(&stMux);
+            if (!silent) {
+              Serial.printf("[BT  ] Active BLE passive scan: %s\n", connectable ? "ON" : "OFF");
+            }
           }
         }
       }
@@ -660,6 +681,11 @@ bool btBegin(const String &hostMac) {
   portENTER_CRITICAL(&qMux);
   qHead = qCount = 0;
   portEXIT_CRITICAL(&qMux);
+  portENTER_CRITICAL(&stMux);
+  bleRearmPending = false;
+  bleRearmAt = 0;
+  bleSilentScanAcks = 0;
+  portEXIT_CRITICAL(&stMux);
   cmdPending = false;
   connectable = false;
   inquiryActive = false;
@@ -684,6 +710,11 @@ void btEnd() {
     portENTER_CRITICAL(&qMux);
     qHead = qCount = 0;
     portEXIT_CRITICAL(&qMux);
+    portENTER_CRITICAL(&stMux);
+    bleRearmPending = false;
+    bleRearmAt = 0;
+    bleSilentScanAcks = 0;
+    portEXIT_CRITICAL(&stMux);
     esp_bt_controller_disable();
     esp_bt_controller_deinit();
     Serial.println("[BT  ] controller disabled and deinitialized");
@@ -698,6 +729,11 @@ bool btRestart(const String &hostMac) {
 void btSetConnectable(bool on) {
   if (!btUp || on == connectable) return;
   connectable = on;
+  if (!on) {
+    portENTER_CRITICAL(&stMux);
+    bleRearmPending = false;
+    portEXIT_CRITICAL(&stMux);
+  }
   uint8_t v = on ? 0x02 : 0x00;  // page scan only; never discoverable
   enqueue(OP_WRITE_SCAN_ENABLE, &v, 1);
   enqueue(OP_READ_SCAN_ENABLE, nullptr, 0);
@@ -742,6 +778,10 @@ void btListenerStart() {
   listenerResult.name[0] = 0;
   listenerResult.cod = 0;
   listenerActive = true;
+  if (btUp && connectable) {
+    bleRearmPending = true;
+    bleRearmAt = millis();
+  }
   portEXIT_CRITICAL(&stMux);
   Serial.println("[BT  ] listener started");
 }
@@ -870,6 +910,29 @@ void btLoop() {
         enqueue(OP_REMOTE_NAME_REQ, req, sizeof(req));
       }
     }
+  }
+
+  bool doBleRearm = false;
+  if (connectable) {
+    bool queueHasRoom = false;
+    portENTER_CRITICAL(&qMux);
+    queueHasRoom = (qCount <= QLEN - 2);
+    portEXIT_CRITICAL(&qMux);
+    if (queueHasRoom) {
+      portENTER_CRITICAL(&stMux);
+      if (bleRearmPending && (int32_t)(now - bleRearmAt) >= 0) {
+        bleRearmPending = false;
+        bleSilentScanAcks += 2;
+        doBleRearm = true;
+      }
+      portEXIT_CRITICAL(&stMux);
+    }
+  }
+  if (doBleRearm) {
+    uint8_t leOff[2] = {0x00, 0x00};
+    uint8_t leOn[2]  = {0x01, 0x00};
+    enqueue(OP_LE_SET_SCAN_ENABLE, leOff, sizeof(leOff));
+    enqueue(OP_LE_SET_SCAN_ENABLE, leOn, sizeof(leOn));
   }
 
   pumpQueue();
