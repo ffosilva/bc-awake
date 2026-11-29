@@ -8,4 +8,5 @@
 *.lck
 ~*
 .DS_Store
+dist/
 
