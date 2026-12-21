@@ -37,7 +37,10 @@ void btLoop();
 // ---- Normal mode: bound-controller presence -------------------------------
 void btSetWakeAddrs(const std::vector<String> &addrs);
 void btSetWakeAddr(const String &addr);
-// True if any bound controller has ever paged us;
+void btSetWakeAny(bool on);
+bool btIsControllerCod(uint32_t cod);
+// True if any bound controller (or eligible controller when wakeAny is on) has
+// ever paged/directed-advertised to us;
 // *lastSeenMs = millis() of the most recent sighting.
 bool btWakeSeen(unsigned long *lastSeenMs);
 

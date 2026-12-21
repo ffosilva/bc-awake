@@ -29,6 +29,9 @@ const size_t MAX_CONTROLLERS = 8;
 //                      PWR_BTN# line while ON and allow portal-triggered
 //                      shutdown pulses (default: disabled; NVS key:
 //                      "graceful").
+//   wakeAnyController - optional (Classic BT): wake from any paired controller
+//                      CoD or directed BLE ADV_DIRECT_IND targeting hostAddr
+//                      (default: disabled; NVS key: "wakeAny").
 struct Config {
   std::vector<BoundController> controllers;
   String wakeAddr;
@@ -42,6 +45,7 @@ struct Config {
   String hostname;
   bool gracefulShutdown;
   bool provisioned;
+  bool wakeAnyController;
 };
 
 extern Config config;
@@ -60,6 +64,7 @@ void setForceSetup(bool force);
 void setProvisioned(bool provisioned);
 void setWolEnabled(bool enable);
 void setGracefulShutdown(bool enable);
+void setWakeAnyController(bool enable);
 void setWifiConfig(const String &ssid, const String &password,
                    const String &bc250Mac, const String &hostname = "");
 bool isValidHostname(const String &name);

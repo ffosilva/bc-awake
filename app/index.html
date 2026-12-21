@@ -531,6 +531,29 @@
         <div class="msg" id="host-msg"></div>
       </div>
 
+      <!-- Wake on Any Paired Controller Card (Classic targets only) -->
+      <div class="card hidden" id="card-wake-any">
+        <div style="font-size:15px;font-weight:bold">Wake on any paired controller <span
+            style="font-size:11px;font-weight:normal;color:var(--muted)">(optional)</span></div>
+        <div class="sub" style="margin:6px 0 12px">
+          Wake the BC250 when any game controller already paired to your computer attempts to connect to the host
+          Bluetooth MAC above, without binding it individually below. Classic non-controller devices (audio, phones,
+          keyboards, mice) and undirected BLE broadcast packets from nearby devices are ignored. Bound controllers
+          below remain optional and still wake the board.
+        </div>
+        <label style="display:flex;align-items:center;gap:10px;cursor:pointer;font-size:13px;color:var(--fg);margin:0">
+          <input type="checkbox" id="wake-any-enabled"
+            style="width:18px;height:18px;margin:0;cursor:pointer;accent-color:var(--accent)" />
+          <span>Wake on any paired controller targeting host MAC</span>
+        </label>
+        <div class="help" style="margin-top:8px">
+          Note: BLE directed advertisements (<code>ADV_DIRECT_IND</code>) do not carry a device class, so any bonded
+          BLE device sending directed packets to the host MAC could wake the board while this is enabled.
+        </div>
+        <button id="btn-save-wake-any" class="secondary" style="margin-top:12px">Save</button>
+        <div class="msg" id="wake-any-msg"></div>
+      </div>
+
       <!-- Controllers card -->
       <div class="card" id="card-controllers">
         <div id="dev-header" style="font-size:15px;font-weight:bold">Bound controllers</div>
@@ -780,6 +803,7 @@
     let listenTimer = null;
     let needsHost = true;
     let gracefulSaved = false;  // persisted graceful-shutdown setting
+    let wakeAnySaved = false;   // persisted wake-on-any-paired-controller setting
     let mode = "classic";
     let isSetupMode = false;
     let boundControllers = [];
@@ -837,7 +861,7 @@
       }
 
       const ctrlCount = (st.controllers || []).length;
-      if (ctrlCount === 0 && mode === "classic") {
+      if (ctrlCount === 0 && mode === "classic" && !st.wakeAnyController) {
         notices.push("No controllers bound. Bluetooth wake will remain inactive until a controller is added.");
       }
 
@@ -1076,18 +1100,22 @@
         $("card-exit-setup").classList.toggle("hidden", !isSetupMode);
         gracefulSaved = !!st.gracefulShutdown;
         $("graceful-enabled").checked = gracefulSaved;
+        wakeAnySaved = !!st.wakeAnyController;
+        if ($("wake-any-enabled")) $("wake-any-enabled").checked = wakeAnySaved;
 
         if (needsHost) {
           $("card-adapter").classList.remove("hidden");
+          $("card-wake-any").classList.remove("hidden");
         } else {
           $("card-adapter").classList.add("hidden");
+          $("card-wake-any").classList.add("hidden");
         }
 
         if (mode === "classic") {
           $("classic-controls").classList.remove("hidden");
           $("ble-controls").classList.add("hidden");
           $("dev-header").textContent = "Bound controllers";
-          $("dev-sub").textContent = "Any bound controller can wake the BC250 from OFF. Up to 8 controllers supported.";
+          updateWakeAnyUi(wakeAnySaved);
         } else {
           $("classic-controls").classList.add("hidden");
           $("ble-controls").classList.remove("hidden");
@@ -1127,6 +1155,42 @@
       }
     };
 
+    function updateWakeAnyUi(enabled) {
+      if (mode !== "classic") return;
+      const devSub = $("dev-sub");
+      const ctrlEmpty = $("ctrl-empty");
+      if (enabled) {
+        if (devSub) devSub.textContent = "Optional: any paired controller targeting the host MAC already wakes the BC250. Bind specific controllers below if needed (up to 8).";
+        if (ctrlEmpty) ctrlEmpty.textContent = "No controllers bound yet (optional while wake on any paired controller is enabled).";
+      } else {
+        if (devSub) devSub.textContent = "Any bound controller can wake the BC250 from OFF. Up to 8 controllers supported.";
+        if (ctrlEmpty) ctrlEmpty.textContent = "No controllers bound yet. Click below to add one.";
+      }
+    }
+
+    if ($("btn-save-wake-any")) {
+      $("btn-save-wake-any").onclick = async () => {
+        const msg = $("wake-any-msg");
+        msg.className = "msg";
+        try {
+          $("btn-save-wake-any").disabled = true;
+          const enabled = $("wake-any-enabled").checked;
+          await api("/api/bt/settings", "POST", { wakeAnyController: enabled });
+          wakeAnySaved = enabled;
+          updateWakeAnyUi(wakeAnySaved);
+          const st = await api("/api/status");
+          renderWarnings(st);
+          msg.className = "msg ok";
+          msg.textContent = enabled ? "Wake on any paired controller enabled." : "Wake on any paired controller disabled.";
+        } catch (e) {
+          msg.className = "msg err";
+          msg.textContent = e.message;
+        } finally {
+          $("btn-save-wake-any").disabled = false;
+        }
+      };
+    }
+
     // --- Controllers ---
     async function refreshControllers() {
       try {
@@ -1136,6 +1200,8 @@
           currentHostAddr = st.hostAddr;
           $("host").value = st.hostAddr;
         }
+        wakeAnySaved = !!st.wakeAnyController;
+        updateWakeAnyUi(wakeAnySaved);
         boundControllers = st.controllers || [];
         renderBoundList();
         renderWarnings(st);
@@ -1734,6 +1800,7 @@
         try {
           const st = await api("/api/status");
           gracefulSaved = !!st.gracefulShutdown;
+          wakeAnySaved = !!st.wakeAnyController;
           if (st.boardState) updateBoardState(st.boardState);
         } catch (e) { /* ignore */ }
       }

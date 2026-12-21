@@ -11,7 +11,7 @@ bool wakeNeedsHostAddr() {
 }
 
 bool wakeBegin() {
-  if (config.controllers.empty() && config.wakeAddr.isEmpty()) {
+  if (!config.wakeAnyController && config.controllers.empty() && config.wakeAddr.isEmpty()) {
     Serial.println("[BT  ] controller/host not configured; BT wake disabled "
                    "(hold button 8s while OFF to configure)");
     return false;
@@ -25,8 +25,10 @@ bool wakeBegin() {
     return false;
   }
   wakeUpdateControllers();
-  Serial.printf("[BT  ] waiting for %d controller(s) (as host %s)\n",
-                (int)config.controllers.size(), config.hostAddr.c_str());
+  Serial.printf("[BT  ] waiting for %d bound controller(s)%s (as host %s)\n",
+                (int)config.controllers.size(),
+                config.wakeAnyController ? " + any paired controller" : "",
+                config.hostAddr.c_str());
   return true;
 }
 
@@ -39,7 +41,9 @@ void wakeUpdateControllers() {
     addrs.push_back(config.wakeAddr);
   }
   btSetWakeAddrs(addrs);
-  Serial.printf("[BT  ] updated wake controller(s): %d active\n", (int)addrs.size());
+  btSetWakeAny(config.wakeAnyController);
+  Serial.printf("[BT  ] updated wake controller(s): %d active, wakeAny=%s\n",
+                (int)addrs.size(), config.wakeAnyController ? "ON" : "OFF");
 }
 
 void wakeLoop() {

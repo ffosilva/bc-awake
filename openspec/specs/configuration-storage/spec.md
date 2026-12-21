@@ -10,7 +10,7 @@ The system SHALL store and retrieve configuration keys from non-volatile storage
 
 #### Scenario: Loading configuration at startup
 - **WHEN** the firmware boots
-- **THEN** the system reads controllers list, hostAddr, passHash, forceSetup, wolEnabled, wifiSsid, wifiPassword, bc250Mac, gracefulShutdown (using key 'graceful'), and provisioned (using key 'provisioned') from NVS Preferences, treating an absent key as disabled or false
+- **THEN** the system reads controllers list, hostAddr, passHash, forceSetup, wolEnabled, wifiSsid, wifiPassword, bc250Mac, gracefulShutdown (using key 'graceful'), wakeAnyController (using key 'wakeAny'), and provisioned (using key 'provisioned') from NVS Preferences, treating an absent key as disabled or false
 
 #### Scenario: Updating configuration values
 - **WHEN** any configuration setter is called
@@ -24,7 +24,7 @@ The system SHALL store and retrieve configuration keys from non-volatile storage
 The system SHALL determine whether the device is fully provisioned based on explicit setup completion or required target-specific parameters.
 
 #### Scenario: Provisioned Classic Bluetooth device
-- **WHEN** provisioned is true or (passHash and hostAddr are non-empty strings and at least one bound controller exists in the controllers list on Classic BT targets)
+- **WHEN** provisioned is true or (passHash and hostAddr are non-empty strings and (at least one bound controller exists in the controllers list or wakeAnyController is true) on Classic BT targets)
 - **THEN** isConfigured returns true
 
 #### Scenario: Provisioned BLE device
@@ -32,7 +32,7 @@ The system SHALL determine whether the device is fully provisioned based on expl
 - **THEN** isConfigured returns true
 
 #### Scenario: Missing required parameters
-- **WHEN** provisioned is false and any required parameter or the controller list is empty
+- **WHEN** provisioned is false and any required parameter is missing (or on Classic BT targets, both the controllers list is empty and wakeAnyController is false)
 - **THEN** isConfigured returns false
 
 ### Requirement: Configuration Reset to Factory Defaults
@@ -40,4 +40,4 @@ The system SHALL clear all persistent configuration keys in non-volatile storage
 
 #### Scenario: Resetting configuration to defaults
 - **WHEN** a configuration reset is triggered
-- **THEN** the system clears all stored keys in the 'bc250' NVS namespace, restores in-memory configuration to default values (empty controllers, empty hostAddr, empty passHash, empty wifiSsid, empty wifiPassword, empty bc250Mac, default hostname, wolEnabled disabled, provisioned disabled), sets forceSetup to true in NVS, and initiates a reboot into setup mode
+- **THEN** the system clears all stored keys in the 'bc250' NVS namespace, restores in-memory configuration to default values (empty controllers, empty hostAddr, empty passHash, empty wifiSsid, empty wifiPassword, empty bc250Mac, default hostname, wolEnabled disabled, gracefulShutdown disabled, wakeAnyController disabled, provisioned disabled), sets forceSetup to true in NVS, and initiates a reboot into setup mode

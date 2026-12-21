@@ -3,7 +3,7 @@
 #include <Preferences.h>
 
 Config config{{},    "", "", "", false,
-              false, "", "", "", "bc-awake", false, false};
+              false, "", "", "", "bc-awake", false, false, false};
 
 static Preferences prefs;
 static const char *NS = "bc250";
@@ -37,6 +37,7 @@ void loadConfig() {
   config.wolEnabled = prefs.getBool("wolEnabled", false);
   config.gracefulShutdown = prefs.getBool("graceful", false);
   config.provisioned = prefs.getBool("provisioned", false);
+  config.wakeAnyController = prefs.getBool("wakeAny", false);
   config.wifiSsid = prefs.getString("wifiSsid", "");
   config.wifiPassword = prefs.getString("wifiPassword", "");
   config.bc250Mac = prefs.getString("bc250Mac", "");
@@ -92,7 +93,8 @@ void loadConfig() {
       setProvisioned(true);
     }
 #else
-    if (config.passHash.length() > 0 && !config.controllers.empty() &&
+    if (config.passHash.length() > 0 &&
+        (!config.controllers.empty() || config.wakeAnyController) &&
         config.hostAddr.length() > 0) {
       setProvisioned(true);
     }
@@ -228,6 +230,13 @@ void setGracefulShutdown(bool enable) {
   prefs.end();
 }
 
+void setWakeAnyController(bool enable) {
+  config.wakeAnyController = enable;
+  prefs.begin(NS, false);
+  prefs.putBool("wakeAny", enable);
+  prefs.end();
+}
+
 void setWifiConfig(const String &ssid, const String &password,
                    const String &bc250Mac, const String &hostname) {
   config.wifiSsid = ssid;
@@ -288,7 +297,8 @@ bool isConfigured() {
 #if defined(WAKE_BLE)
   return config.passHash.length() > 0 && config.wakeAddr.length() > 0;
 #else
-  return config.passHash.length() > 0 && !config.controllers.empty() &&
+  return config.passHash.length() > 0 &&
+         (!config.controllers.empty() || config.wakeAnyController) &&
          config.hostAddr.length() > 0;
 #endif
 }
@@ -299,5 +309,5 @@ void resetConfig() {
   prefs.putBool("forceSetup", true);
   prefs.end();
 
-  config = {{}, "", "", "", true, false, "", "", "", "bc-awake", false, false};
+  config = {{}, "", "", "", true, false, "", "", "", "bc-awake", false, false, false};
 }

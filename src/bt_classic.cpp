@@ -163,6 +163,7 @@ static portMUX_TYPE stMux = portMUX_INITIALIZER_UNLOCKED;
 static const int MAX_WAKE_ADDRS = 8;
 static uint8_t   wakeAddrs[MAX_WAKE_ADDRS][6];  // HCI (little-endian) order
 static int       wakeAddrCount = 0;
+static bool      wakeAny       = false;
 static volatile bool          wakeSeenEver = false;
 static volatile unsigned long wakeLastSeen = 0;
 
@@ -315,6 +316,11 @@ static void handleBleAdv(const uint8_t *addrLe, bool isDirected,
         break;
       }
     }
+    if (!isWake && wakeAny && isDirected) {
+      wakeLastSeen = millis();
+      wakeSeenEver = true;
+      isWake = true;
+    }
   } else if (isDirected || isGamepadAd) {
     if (!listenerResult.detected || strcmp(listenerResult.addr, fromAddr) == 0) {
       shouldListen = true;
@@ -453,6 +459,11 @@ static int onHostRecv(uint8_t *data, uint16_t len) {
               break;
             }
           }
+          if (!isWake && wakeAny && btIsControllerCod(cod)) {
+            wakeLastSeen = millis();
+            wakeSeenEver = true;
+            isWake = true;
+          }
         }
 
         // Record for interactive listener mode
@@ -485,8 +496,8 @@ static int onHostRecv(uint8_t *data, uint16_t len) {
         memcpy(params, p, 6);
         params[6] = REJECT_UNACCEPTABLE_ADDR;
         enqueue(OP_REJECT_CONN_REQ, params, sizeof(params));
-        Serial.printf("[BT  ] Connection_Request from %s (wake match: %s, rejecting)\n",
-                      fromAddr, isWake ? "YES" : "NO");
+        Serial.printf("[BT  ] Connection_Request from %s (cod=0x%06X, wake match: %s, rejecting)\n",
+                      fromAddr, (unsigned)cod, isWake ? "YES" : "NO");
       }
       break;
 
@@ -766,6 +777,21 @@ void btSetWakeAddr(const String &addr) {
   btSetWakeAddrs(addrs);
 }
 
+void btSetWakeAny(bool on) {
+  portENTER_CRITICAL(&stMux);
+  wakeAny = on;
+  portEXIT_CRITICAL(&stMux);
+  Serial.printf("[BT  ] wake on any paired controller: %s\n", on ? "ON" : "OFF");
+}
+
+bool btIsControllerCod(uint32_t cod) {
+  uint8_t major = (cod >> 8) & 0x1F;
+  uint8_t minor = (cod >> 2) & 0x3F;
+  if (major != 0x05) return false;
+  uint8_t sub = minor & 0x0F;
+  return (sub == 0x01) || (sub == 0x02) || (minor == 0x00);
+}
+
 bool btWakeSeen(unsigned long *lastSeenMs) {
   if (lastSeenMs) *lastSeenMs = wakeLastSeen;
   return wakeSeenEver;
@@ -850,8 +876,9 @@ String btResolveHeuristicName(const char *mac, uint32_t cod) {
   uint8_t major = (cod >> 8) & 0x1F;
   uint8_t minor = (cod >> 2) & 0x3F;
   if (major == 0x05) {
-    if (minor & 0x08) return "Gamepad";
-    if (minor & 0x04) return "Joystick";
+    uint8_t sub = minor & 0x0F;
+    if (sub == 0x02) return "Gamepad";
+    if (sub == 0x01) return "Joystick";
     return "Wireless Peripheral";
   }
 

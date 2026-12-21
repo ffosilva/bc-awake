@@ -285,7 +285,7 @@ After authentication, the portal web interface SHALL present its settings in fou
 
 #### Scenario: Tab contents
 - **WHEN** the tabbed view is displayed
-- **THEN** the Bluetooth tab contains the adapter address (Classic targets) and bound controllers or BLE picker; the Network tab contains Wake-on-LAN, Wi-Fi, hostname, and BC250 Ethernet MAC settings; the Power tab contains live power state telemetry, ATX power supply controls (Power On and Force Cut Power with confirmation), and motherboard power button settings and pulse action; the System tab contains firmware information and update, password change, configuration reset, and the exit setup action
+- **THEN** the Bluetooth tab contains the adapter address (Classic targets), the wake-on-any-paired-controller toggle (Classic targets), and bound controllers or BLE picker; the Network tab contains Wake-on-LAN, Wi-Fi, hostname, and BC250 Ethernet MAC settings; the Power tab contains live power state telemetry, ATX power supply controls (Power On and Force Cut Power with confirmation), and motherboard power button settings and pulse action; the System tab contains firmware information and update, password change, configuration reset, and the exit setup action
 
 ### Requirement: Non-Blocking Configuration Warnings
 The portal web interface SHALL indicate missing optional configuration as non-blocking warnings rather than preventing navigation or completion.
@@ -295,8 +295,12 @@ The portal web interface SHALL indicate missing optional configuration as non-bl
 - **THEN** the interface displays a notice that Bluetooth wake is inactive until an adapter address is set, and the Bluetooth tab label shows a warning indicator
 
 #### Scenario: No controllers bound
-- **WHEN** the Bluetooth tab is shown with no bound controllers
+- **WHEN** the Bluetooth tab is shown with no bound controllers and wake-on-any-paired-controller is disabled
 - **THEN** the interface displays a notice that no controller can wake the host, without disabling any other tab or the exit setup action
+
+#### Scenario: No controllers bound with wake-on-any enabled
+- **WHEN** the Bluetooth tab is shown on a Classic target with no bound controllers and wake-on-any-paired-controller is enabled
+- **THEN** the interface suppresses the "No controllers bound" notice while still displaying the missing adapter address warning if no adapter address is saved
 
 ### Requirement: Bluetooth Adapter Address Editing
 On Classic Bluetooth targets, the Bluetooth tab SHALL allow viewing and saving the host adapter address independently of other settings, and SHALL disable interactive pairing until an adapter address is saved.
@@ -428,3 +432,41 @@ The portal web interface SHALL adhere to the BC Awake branding identity and colo
 #### Scenario: Visual styling adhering to branding palette
 - **WHEN** a client loads the setup web interface
 - **THEN** the interface renders the "BC Awake" brand identity using the official palette: background `#16171c`, card surface `#1f222a` (border `#2c323e`), electric blue primary accent `#0e92f6`, neon cyan secondary accent `#38e1ed`, and high-contrast foreground text `#e6edf3`
+
+### Requirement: Wake on Any Paired Controller Setting Endpoint
+The setup portal SHALL report `wakeAnyController` in `GET /api/status` and provide an authenticated `POST /api/bt/settings` endpoint to persist and synchronize it at runtime on Dual-Mode Classic Bluetooth targets.
+
+#### Scenario: Status reports wakeAnyController
+- **WHEN** a client performs a GET request to `/api/status`
+- **THEN** the JSON response includes boolean field `wakeAnyController` reflecting the persisted value
+
+#### Scenario: Saving wakeAnyController on Classic target
+- **WHEN** an authenticated POST request to `/api/bt/settings` carries a boolean `wakeAnyController` on a Classic Bluetooth target
+- **THEN** the system persists the value to NVS immediately, updates the active Bluetooth wake filter without rebooting, and returns HTTP 200 with `{"ok":true}`
+
+#### Scenario: Rejecting unauthenticated request
+- **WHEN** a POST request is sent to `/api/bt/settings` without a valid `X-Auth-Token` header
+- **THEN** the system rejects the request with HTTP status 401 Unauthorized without modifying stored configuration
+
+#### Scenario: Rejecting missing or non-boolean payload
+- **WHEN** an authenticated POST request to `/api/bt/settings` omits `wakeAnyController` or provides a non-boolean value
+- **THEN** the system rejects the request with HTTP status 400 Bad Request without modifying stored configuration
+
+#### Scenario: Rejecting request on BLE-only target
+- **WHEN** an authenticated POST request is sent to `/api/bt/settings` on a BLE-only target
+- **THEN** the system rejects the request with HTTP status 400 Bad Request without modifying stored configuration
+
+### Requirement: Wake on Any Paired Controller User Interface
+The portal web interface SHALL provide a checkbox and save control on the Bluetooth tab for Classic targets to toggle `wakeAnyController`, and SHALL hide this control on BLE-only targets.
+
+#### Scenario: Displaying and saving toggle on Classic target
+- **WHEN** the user opens the Bluetooth tab on a Classic Bluetooth target, toggles the wake-on-any-paired-controller checkbox, and clicks Save
+- **THEN** the interface sends an authenticated POST request to `/api/bt/settings` with the selected `wakeAnyController` boolean, refreshes status warnings, and displays an inline confirmation message
+
+#### Scenario: Control hidden on BLE-only target
+- **WHEN** the Bluetooth tab is displayed on a BLE-only target
+- **THEN** the wake-on-any-paired-controller card and controls are hidden
+
+#### Scenario: Explaining BLE broadcast filtering and optional binding
+- **WHEN** the wake-on-any-paired-controller card is displayed on a Classic Bluetooth target
+- **THEN** the interface explains that any paired controller targeting the host Bluetooth MAC can wake the board without individual binding, that undirected BLE broadcast packets are ignored, and that the bound controllers list remains optional

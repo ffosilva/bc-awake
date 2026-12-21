@@ -104,6 +104,7 @@ static void handleStatus(AsyncWebServerRequest *req) {
   doc["hostname"] = config.hostname.isEmpty() ? "bc-awake" : config.hostname;
   doc["boardState"] = getBoardStateName();
   doc["gracefulShutdown"] = config.gracefulShutdown;
+  doc["wakeAnyController"] = config.wakeAnyController;
 
   JsonArray arr = doc["controllers"].to<JsonArray>();
   for (const auto &c : config.controllers) {
@@ -404,6 +405,29 @@ static void handleControllersRename(AsyncWebServerRequest *req,
   req->send(200, "application/json", "{\"ok\":true}");
 }
 
+static void handleBtSettings(AsyncWebServerRequest *req, JsonVariant &json) {
+  if (!authed(req)) {
+    sendJsonError(req, 401, "unauthorized");
+    return;
+  }
+  if (!wakeNeedsHostAddr()) {
+    sendJsonError(
+        req, 400,
+        "wake on any controller is not supported on BLE-only targets");
+    return;
+  }
+  JsonObject o = json.as<JsonObject>();
+  if (!o["wakeAnyController"].is<bool>()) {
+    sendJsonError(req, 400, "wakeAnyController (boolean) required");
+    return;
+  }
+  setWakeAnyController(o["wakeAnyController"].as<bool>());
+  wakeUpdateControllers();
+  Serial.printf("[PORTAL] wakeAnyController=%d\n",
+                config.wakeAnyController ? 1 : 0);
+  req->send(200, "application/json", "{\"ok\":true}");
+}
+
 // Persist the optional graceful-shutdown (PWR_BTN# mirroring) setting.
 static void handlePower(AsyncWebServerRequest *req, JsonVariant &json) {
   if (!authed(req)) {
@@ -603,6 +627,8 @@ static void registerRoutes() {
   server.addHandler(new AsyncCallbackJsonWebHandler("/api/host", handleHost));
   server.addHandler(
       new AsyncCallbackJsonWebHandler("/api/bt/host", handleHost));
+  server.addHandler(
+      new AsyncCallbackJsonWebHandler("/api/bt/settings", handleBtSettings));
   server.addHandler(
       new AsyncCallbackJsonWebHandler("/api/select", handleSelect));
   server.addHandler(
