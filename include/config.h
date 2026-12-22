@@ -12,6 +12,25 @@ struct BoundController {
 };
 
 const size_t MAX_CONTROLLERS = 8;
+const size_t MAX_WAKE_HISTORY = 5;
+const size_t MAX_BLOCKLIST = 16;
+const size_t MAX_DEVICE_NAME_LEN = 32;
+
+// Recent Bluetooth wake source entry (last 5 unique MACs, newest first).
+struct WakeHistoryEntry {
+  String mac;
+  String name;
+  String transport;  // "classic" or "ble"
+  uint32_t cod;
+};
+
+// Blocked Bluetooth device entry (never wakes the board).
+struct BlockedDevice {
+  String mac;
+  String name;
+  String transport;  // "classic", "ble", or ""
+  uint32_t cod;
+};
 
 // Persistent configuration, stored in NVS via the Preferences library.
 //   controllers - array of bound controllers (Classic BT, up to 8).
@@ -32,6 +51,10 @@ const size_t MAX_CONTROLLERS = 8;
 //   wakeAnyController - optional (Classic BT): wake from any paired controller
 //                      CoD or directed BLE ADV_DIRECT_IND targeting hostAddr
 //                      (default: disabled; NVS key: "wakeAny").
+//   wakeHistory - last 5 unique Bluetooth MACs that powered the board on
+//                 (newest first; NVS key: "wakeHist").
+//   blocklist   - Bluetooth MACs blocked from waking the board (up to 16;
+//                 NVS key: "blocklist").
 struct Config {
   std::vector<BoundController> controllers;
   String wakeAddr;
@@ -46,6 +69,8 @@ struct Config {
   bool gracefulShutdown;
   bool provisioned;
   bool wakeAnyController;
+  std::vector<WakeHistoryEntry> wakeHistory;
+  std::vector<BlockedDevice> blocklist;
 };
 
 extern Config config;
@@ -57,7 +82,15 @@ bool addController(const String &mac, const String &name);
 bool removeController(const String &mac);
 bool renameController(const String &mac, const String &name);
 
-void setWakeAddr(const String &addr);
+bool isGenericControllerName(const String &name);
+void recordWakeHistory(const String &mac, const String &name,
+                       const String &transport, uint32_t cod);
+bool isMacBlocked(const String &mac);
+bool addBlockedDevice(const String &mac, const String &name,
+                      const String &transport, uint32_t cod);
+bool removeBlockedDevice(const String &mac);
+
+void setWakeAddr(const String &addr, const String &name = "");
 void setHostAddr(const String &addr);
 void setPassHash(const String &hash);
 void setForceSetup(bool force);

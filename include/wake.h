@@ -10,6 +10,14 @@ struct WakeDev {
   bool     paged;      // paged our host (Classic only, false for BLE)
 };
 
+struct WakeSource {
+  char     mac[18];
+  char     advName[33];
+  uint32_t cod;
+  bool     isBle;
+  bool     isRandomAddr;
+};
+
 // Mode metadata
 const char *wakeModeName();        // "classic" or "ble"
 bool        wakeNeedsHostAddr();    // true for Classic BT, false for BLE
@@ -19,7 +27,7 @@ bool wakeBegin();
 void wakeStop();
 void wakeLoop();
 void wakeSetConnectable(bool on);
-bool wakeSeen(unsigned long *lastSeenMs);
+bool wakeSeen(unsigned long *lastSeenMs, WakeSource *source = nullptr);
 void wakeUpdateControllers();
 
 // Setup portal

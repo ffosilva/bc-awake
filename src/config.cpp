@@ -1,14 +1,60 @@
 #include "config.h"
 #include <ArduinoJson.h>
 #include <Preferences.h>
+#include <mutex>
 
 Config config{{},    "", "", "", false,
-              false, "", "", "", "bc-awake", false, false, false};
+              false, "", "", "", "bc-awake", false, false, false, {}, {}};
 
 static Preferences prefs;
 static const char *NS = "bc250";
+static std::recursive_mutex g_cfgMutex;
 
-static void saveControllersNvs() {
+static String sanitizeName(String s) {
+  s.trim();
+  for (unsigned int i = 0; i < s.length(); i++) {
+    if ((unsigned char)s[i] < 0x20) {
+      s.setCharAt(i, ' ');
+    }
+  }
+  s.trim();
+  if (s.length() > MAX_DEVICE_NAME_LEN) {
+    size_t len = MAX_DEVICE_NAME_LEN;
+    while (len > 0 && ((uint8_t)s[len] & 0xC0) == 0x80) {
+      len--;
+    }
+    s.remove(len);
+  }
+  return s;
+}
+
+static String normalizeTransport(String tr) {
+  tr.trim();
+  tr.toLowerCase();
+  if (tr == "classic" || tr == "ble") {
+    return tr;
+  }
+  return "";
+}
+
+bool isGenericControllerName(const String &name) {
+  String s = name;
+  s.trim();
+  if (s.isEmpty()) return true;
+  if (s.equalsIgnoreCase("Wireless Controller") ||
+      s.equalsIgnoreCase("Controller")) {
+    return true;
+  }
+  if (s.length() > 11 && s.substring(0, 11).equalsIgnoreCase("Controller ")) {
+    for (unsigned int i = 11; i < s.length(); i++) {
+      if (!isDigit((unsigned char)s[i])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+static String serializeControllersJson() {
   JsonDocument doc;
   JsonArray arr = doc.to<JsonArray>();
   for (const auto &c : config.controllers) {
@@ -18,18 +64,119 @@ static void saveControllersNvs() {
   }
   String out;
   serializeJson(doc, out);
+  return out;
+}
 
-  prefs.begin(NS, false);
-  prefs.putString("controllers", out);
+static String serializeWakeHistoryJson() {
+  JsonDocument doc;
+  JsonArray arr = doc.to<JsonArray>();
+  for (const auto &e : config.wakeHistory) {
+    JsonObject obj = arr.add<JsonObject>();
+    obj["mac"] = e.mac;
+    obj["name"] = e.name;
+    obj["tr"] = e.transport;
+    obj["cod"] = e.cod;
+  }
+  String out;
+  serializeJson(doc, out);
+  return out;
+}
+
+static String serializeBlocklistJson() {
+  JsonDocument doc;
+  JsonArray arr = doc.to<JsonArray>();
+  for (const auto &b : config.blocklist) {
+    JsonObject obj = arr.add<JsonObject>();
+    obj["mac"] = b.mac;
+    obj["name"] = b.name;
+    obj["tr"] = b.transport;
+    obj["cod"] = b.cod;
+  }
+  String out;
+  serializeJson(doc, out);
+  return out;
+}
+
+static bool writeWakeAddrInOpenPrefs() {
   if (!config.controllers.empty()) {
-    prefs.putString("wakeAddr", config.controllers[0].mac);
-  } else {
-    prefs.putString("wakeAddr", "");
+    const String &primary = config.controllers[0].mac;
+    return prefs.putString("wakeAddr", primary) == primary.length();
+  }
+  return !prefs.isKey("wakeAddr") || prefs.remove("wakeAddr");
+}
+
+static bool saveControllersNvs() {
+  String out = serializeControllersJson();
+  if (!prefs.begin(NS, false)) return false;
+  bool ok = (prefs.putString("controllers", out) == out.length());
+  if (ok) {
+    ok = writeWakeAddrInOpenPrefs();
   }
   prefs.end();
+  return ok;
+}
+
+static bool saveWakeHistoryNvs() {
+  String out = serializeWakeHistoryJson();
+  if (!prefs.begin(NS, false)) return false;
+  bool ok = (prefs.putString("wakeHist", out) == out.length());
+  prefs.end();
+  return ok;
+}
+
+static bool saveBlocklistNvs() {
+  String out = serializeBlocklistJson();
+  if (!prefs.begin(NS, false)) return false;
+  bool ok = (prefs.putString("blocklist", out) == out.length());
+  prefs.end();
+  return ok;
+}
+
+static bool saveControllersAndBlocklistNvs() {
+  String blkOut = serializeBlocklistJson();
+  String ctrlOut = serializeControllersJson();
+  if (!prefs.begin(NS, false)) return false;
+  bool ok = (prefs.putString("blocklist", blkOut) == blkOut.length());
+  if (ok) {
+    ok = (prefs.putString("controllers", ctrlOut) == ctrlOut.length());
+  }
+  if (ok) {
+    ok = writeWakeAddrInOpenPrefs();
+  }
+  prefs.end();
+  return ok;
+}
+
+static bool removeFromBlocklistInMemory(const String &normMac) {
+  for (auto it = config.blocklist.begin(); it != config.blocklist.end(); ++it) {
+    if (it->mac.equalsIgnoreCase(normMac)) {
+      config.blocklist.erase(it);
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool removeFromControllersInMemory(const String &normMac) {
+  bool removed = false;
+  for (auto it = config.controllers.begin(); it != config.controllers.end();) {
+    if (it->mac.equalsIgnoreCase(normMac)) {
+      it = config.controllers.erase(it);
+      removed = true;
+    } else {
+      ++it;
+    }
+  }
+  if (removed) {
+    config.wakeAddr =
+        config.controllers.empty() ? "" : config.controllers[0].mac;
+  }
+  return removed;
 }
 
 void loadConfig() {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
+
   prefs.begin(NS, true); // read-only
   config.hostAddr = prefs.getString("hostAddr", "");
   config.passHash = prefs.getString("passHash", "");
@@ -47,7 +194,53 @@ void loadConfig() {
   }
   String controllersJson = prefs.getString("controllers", "");
   String legacyWakeAddr = prefs.getString("wakeAddr", "");
+  String wakeHistJson = prefs.getString("wakeHist", "");
+  String blocklistJson = prefs.getString("blocklist", "");
   prefs.end();
+
+  config.wakeHistory.clear();
+  if (!wakeHistJson.isEmpty()) {
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, wakeHistJson);
+    if (!err && doc.is<JsonArray>()) {
+      for (JsonObject obj : doc.as<JsonArray>()) {
+        WakeHistoryEntry e;
+        e.mac = obj["mac"] | "";
+        e.name = sanitizeName(String(obj["name"] | ""));
+        e.transport = normalizeTransport(String(obj["tr"] | ""));
+        e.cod = (obj["cod"] | 0u) & 0xFFFFFFu;
+        e.mac.trim();
+        e.mac.toLowerCase();
+        if (!e.mac.isEmpty()) {
+          config.wakeHistory.push_back(e);
+          if (config.wakeHistory.size() >= MAX_WAKE_HISTORY)
+            break;
+        }
+      }
+    }
+  }
+
+  config.blocklist.clear();
+  if (!blocklistJson.isEmpty()) {
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, blocklistJson);
+    if (!err && doc.is<JsonArray>()) {
+      for (JsonObject obj : doc.as<JsonArray>()) {
+        BlockedDevice b;
+        b.mac = obj["mac"] | "";
+        b.name = sanitizeName(String(obj["name"] | ""));
+        b.transport = normalizeTransport(String(obj["tr"] | ""));
+        b.cod = (obj["cod"] | 0u) & 0xFFFFFFu;
+        b.mac.trim();
+        b.mac.toLowerCase();
+        if (!b.mac.isEmpty()) {
+          config.blocklist.push_back(b);
+          if (config.blocklist.size() >= MAX_BLOCKLIST)
+            break;
+        }
+      }
+    }
+  }
 
   config.controllers.clear();
   if (!controllersJson.isEmpty()) {
@@ -57,7 +250,7 @@ void loadConfig() {
       for (JsonObject obj : doc.as<JsonArray>()) {
         BoundController c;
         c.mac = obj["mac"] | "";
-        c.name = obj["name"] | "";
+        c.name = sanitizeName(String(obj["name"] | ""));
         c.mac.trim();
         c.mac.toLowerCase();
         if (!c.mac.isEmpty()) {
@@ -71,6 +264,7 @@ void loadConfig() {
 
   // Automatic migration: if controllers array is empty and legacy wakeAddr
   // exists
+  bool migratedLegacy = false;
   if (config.controllers.empty() && !legacyWakeAddr.isEmpty()) {
     legacyWakeAddr.trim();
     legacyWakeAddr.toLowerCase();
@@ -78,13 +272,28 @@ void loadConfig() {
     c.mac = legacyWakeAddr;
     c.name = "Controller 1";
     config.controllers.push_back(c);
-    saveControllersNvs();
+    migratedLegacy = true;
   }
 
   if (!config.controllers.empty()) {
     config.wakeAddr = config.controllers[0].mac;
   } else {
     config.wakeAddr = legacyWakeAddr;
+  }
+
+  // Boot reconciliation: if a MAC appears in both controllers and blocklist,
+  // the blocklist wins.
+  bool reconciled = false;
+  for (const auto &b : config.blocklist) {
+    if (removeFromControllersInMemory(b.mac)) {
+      reconciled = true;
+    }
+  }
+  if (reconciled) {
+    Serial.println("[CFG ] reconciled bound controllers against blocklist");
+    saveControllersAndBlocklistNvs();
+  } else if (migratedLegacy) {
+    saveControllersNvs();
   }
 
   if (!config.provisioned) {
@@ -109,6 +318,7 @@ static void putString(const char *key, const String &val) {
 }
 
 void setControllers(const std::vector<BoundController> &controllers) {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
   config.controllers = controllers;
   if (config.controllers.size() > MAX_CONTROLLERS) {
     config.controllers.resize(MAX_CONTROLLERS);
@@ -118,91 +328,243 @@ void setControllers(const std::vector<BoundController> &controllers) {
 }
 
 bool addController(const String &mac, const String &name) {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
   String normMac = mac;
   normMac.trim();
   normMac.toLowerCase();
   if (normMac.isEmpty())
     return false;
 
-  String friendly = name;
-  friendly.trim();
+  String friendly = sanitizeName(name);
   if (friendly.isEmpty())
     friendly = "Wireless Controller";
 
+  auto origControllers = config.controllers;
+  auto origBlocklist = config.blocklist;
+  String origWakeAddr = config.wakeAddr;
+
+  bool updatedExisting = false;
   for (auto &c : config.controllers) {
     if (c.mac.equalsIgnoreCase(normMac)) {
       c.name = friendly;
-      saveControllersNvs();
-      return true;
+      updatedExisting = true;
+      break;
     }
   }
 
-  if (config.controllers.size() >= MAX_CONTROLLERS) {
-    return false;
+  if (!updatedExisting) {
+    if (config.controllers.size() >= MAX_CONTROLLERS) {
+      return false;
+    }
+    config.controllers.push_back({normMac, friendly});
+    config.wakeAddr = config.controllers[0].mac;
   }
 
-  config.controllers.push_back({normMac, friendly});
-  config.wakeAddr = config.controllers[0].mac;
-  saveControllersNvs();
+  bool blocklistChanged = removeFromBlocklistInMemory(normMac);
+  bool saved = blocklistChanged ? saveControllersAndBlocklistNvs()
+                                : saveControllersNvs();
+  if (!saved) {
+    config.controllers = origControllers;
+    config.blocklist = origBlocklist;
+    config.wakeAddr = origWakeAddr;
+    Serial.println("[CFG ] persist failed in addController");
+    return false;
+  }
   return true;
 }
 
 bool removeController(const String &mac) {
-  for (auto it = config.controllers.begin(); it != config.controllers.end();
-       ++it) {
-    if (it->mac.equalsIgnoreCase(mac)) {
-      config.controllers.erase(it);
-      config.wakeAddr =
-          config.controllers.empty() ? "" : config.controllers[0].mac;
-      saveControllersNvs();
-      return true;
-    }
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
+  auto origControllers = config.controllers;
+  String origWakeAddr = config.wakeAddr;
+
+  if (!removeFromControllersInMemory(mac)) {
+    return false;
   }
-  return false;
+  if (!saveControllersNvs()) {
+    config.controllers = origControllers;
+    config.wakeAddr = origWakeAddr;
+    Serial.println("[CFG ] persist failed in removeController");
+    return false;
+  }
+  return true;
 }
 
 bool renameController(const String &mac, const String &name) {
-  String friendly = name;
-  friendly.trim();
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
+  String friendly = sanitizeName(name);
   if (friendly.isEmpty())
     friendly = "Wireless Controller";
 
   for (auto &c : config.controllers) {
     if (c.mac.equalsIgnoreCase(mac)) {
+      String origName = c.name;
       c.name = friendly;
-      saveControllersNvs();
+      if (!saveControllersNvs()) {
+        c.name = origName;
+        Serial.println("[CFG ] persist failed in renameController");
+        return false;
+      }
       return true;
     }
   }
   return false;
 }
 
-void setWakeAddr(const String &addr) {
+void recordWakeHistory(const String &mac, const String &name,
+                       const String &transport, uint32_t cod) {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
+  String normMac = mac;
+  normMac.trim();
+  normMac.toLowerCase();
+  if (normMac.isEmpty())
+    return;
+
+  for (auto it = config.wakeHistory.begin(); it != config.wakeHistory.end();) {
+    if (it->mac.equalsIgnoreCase(normMac)) {
+      it = config.wakeHistory.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  WakeHistoryEntry entry;
+  entry.mac = normMac;
+  entry.name = sanitizeName(name);
+  entry.transport = normalizeTransport(transport);
+  entry.cod = cod & 0xFFFFFFu;
+  config.wakeHistory.insert(config.wakeHistory.begin(), entry);
+
+  if (config.wakeHistory.size() > MAX_WAKE_HISTORY) {
+    config.wakeHistory.resize(MAX_WAKE_HISTORY);
+  }
+  if (!saveWakeHistoryNvs()) {
+    Serial.println("[CFG ] WARNING: failed to persist wake history");
+  }
+}
+
+bool isMacBlocked(const String &mac) {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
+  for (const auto &b : config.blocklist) {
+    if (b.mac.equalsIgnoreCase(mac)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool addBlockedDevice(const String &mac, const String &name,
+                      const String &transport, uint32_t cod) {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
+  String normMac = mac;
+  normMac.trim();
+  normMac.toLowerCase();
+  if (normMac.isEmpty())
+    return false;
+
+  String cleanName = sanitizeName(name);
+  String cleanTr = normalizeTransport(transport);
+  uint32_t maskedCod = cod & 0xFFFFFFu;
+
+  auto origControllers = config.controllers;
+  auto origBlocklist = config.blocklist;
+  String origWakeAddr = config.wakeAddr;
+
+  bool found = false;
+  for (auto &b : config.blocklist) {
+    if (b.mac.equalsIgnoreCase(normMac)) {
+      if (!cleanName.isEmpty()) b.name = cleanName;
+      if (!cleanTr.isEmpty()) b.transport = cleanTr;
+      if (maskedCod != 0) b.cod = maskedCod;
+      found = true;
+      break;
+    }
+  }
+
+  if (!found) {
+    if (config.blocklist.size() >= MAX_BLOCKLIST) {
+      return false;
+    }
+    config.blocklist.push_back({normMac, cleanName, cleanTr, maskedCod});
+  }
+
+  bool controllersChanged = removeFromControllersInMemory(normMac);
+  bool saved = controllersChanged ? saveControllersAndBlocklistNvs()
+                                  : saveBlocklistNvs();
+  if (!saved) {
+    config.controllers = origControllers;
+    config.blocklist = origBlocklist;
+    config.wakeAddr = origWakeAddr;
+    Serial.println("[CFG ] persist failed in addBlockedDevice");
+    return false;
+  }
+  return true;
+}
+
+bool removeBlockedDevice(const String &mac) {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
+  String normMac = mac;
+  normMac.trim();
+  normMac.toLowerCase();
+
+  auto origBlocklist = config.blocklist;
+  if (!removeFromBlocklistInMemory(normMac)) {
+    return false;
+  }
+  if (!saveBlocklistNvs()) {
+    config.blocklist = origBlocklist;
+    Serial.println("[CFG ] persist failed in removeBlockedDevice");
+    return false;
+  }
+  return true;
+}
+
+void setWakeAddr(const String &addr, const String &name) {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
   String norm = addr;
   norm.trim();
   norm.toLowerCase();
+
+  auto origControllers = config.controllers;
+  auto origBlocklist = config.blocklist;
+  String origWakeAddr = config.wakeAddr;
+
+  bool blocklistChanged = false;
   config.wakeAddr = norm;
+  config.controllers.clear();
   if (!norm.isEmpty()) {
-    config.controllers.clear();
-    config.controllers.push_back({norm, "Controller 1"});
-    saveControllersNvs();
-  } else {
-    config.controllers.clear();
-    saveControllersNvs();
+    String cleanName = sanitizeName(name);
+    if (cleanName.isEmpty()) {
+      cleanName = "Controller 1";
+    }
+    blocklistChanged = removeFromBlocklistInMemory(norm);
+    config.controllers.push_back({norm, cleanName});
+  }
+
+  bool saved = blocklistChanged ? saveControllersAndBlocklistNvs()
+                                : saveControllersNvs();
+  if (!saved) {
+    config.controllers = origControllers;
+    config.blocklist = origBlocklist;
+    config.wakeAddr = origWakeAddr;
+    Serial.println("[CFG ] persist failed in setWakeAddr");
   }
 }
 
 void setHostAddr(const String &addr) {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
   config.hostAddr = addr;
   putString("hostAddr", addr);
 }
 
 void setPassHash(const String &hash) {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
   config.passHash = hash;
   putString("passHash", hash);
 }
 
 void setForceSetup(bool force) {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
   config.forceSetup = force;
   prefs.begin(NS, false);
   prefs.putBool("forceSetup", force);
@@ -210,6 +572,7 @@ void setForceSetup(bool force) {
 }
 
 void setProvisioned(bool provisioned) {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
   config.provisioned = provisioned;
   prefs.begin(NS, false);
   prefs.putBool("provisioned", provisioned);
@@ -217,6 +580,7 @@ void setProvisioned(bool provisioned) {
 }
 
 void setWolEnabled(bool enable) {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
   config.wolEnabled = enable;
   prefs.begin(NS, false);
   prefs.putBool("wolEnabled", enable);
@@ -224,6 +588,7 @@ void setWolEnabled(bool enable) {
 }
 
 void setGracefulShutdown(bool enable) {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
   config.gracefulShutdown = enable;
   prefs.begin(NS, false);
   prefs.putBool("graceful", enable);
@@ -231,6 +596,7 @@ void setGracefulShutdown(bool enable) {
 }
 
 void setWakeAnyController(bool enable) {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
   config.wakeAnyController = enable;
   prefs.begin(NS, false);
   prefs.putBool("wakeAny", enable);
@@ -239,6 +605,7 @@ void setWakeAnyController(bool enable) {
 
 void setWifiConfig(const String &ssid, const String &password,
                    const String &bc250Mac, const String &hostname) {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
   config.wifiSsid = ssid;
   config.wifiPassword = password;
   String normMac = bc250Mac;
@@ -278,6 +645,7 @@ bool isValidHostname(const String &name) {
 }
 
 void setHostname(const String &hostname) {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
   String norm = hostname;
   norm.trim();
   norm.toLowerCase();
@@ -304,10 +672,11 @@ bool isConfigured() {
 }
 
 void resetConfig() {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
   prefs.begin(NS, false);
   prefs.clear();
   prefs.putBool("forceSetup", true);
   prefs.end();
 
-  config = {{}, "", "", "", true, false, "", "", "", "bc-awake", false, false, false};
+  config = {{}, "", "", "", true, false, "", "", "", "bc-awake", false, false, false, {}, {}};
 }

@@ -13,11 +13,15 @@ bool wakeNeedsHostAddr() {
 // Normal mode wake scan tracking
 static volatile bool          bleSeenEver = false;
 static volatile unsigned long bleLastSeen = 0;
+static WakeSource             bleWakeSource = {{0}, {0}, 0, true, false};
 static bool                   bleInitialized = false;
 
 static const int MAX_BLE_WAKE_ADDRS = 8;
 static char      bleWakeAddrs[MAX_BLE_WAKE_ADDRS][18];
 static int       bleWakeAddrCount = 0;
+static const int MAX_BLE_BLOCKED_ADDRS = 16;
+static char      bleBlockedAddrs[MAX_BLE_BLOCKED_ADDRS][18];
+static int       bleBlockedAddrCount = 0;
 static portMUX_TYPE bleWakeMux = portMUX_INITIALIZER_UNLOCKED;
 
 static void ensureBleInit() {
@@ -31,12 +35,34 @@ class WakeScanCallbacks : public NimBLEScanCallbacks {
   void onResult(const NimBLEAdvertisedDevice *dev) override {
     std::string addrStr = dev->getAddress().toString();
     const char *devAddr = addrStr.c_str();
+    std::string nameStr = dev->getName();
 
     portENTER_CRITICAL(&bleWakeMux);
+    for (int i = 0; i < bleBlockedAddrCount; i++) {
+      if (strcasecmp(devAddr, bleBlockedAddrs[i]) == 0) {
+        portEXIT_CRITICAL(&bleWakeMux);
+        return;
+      }
+    }
     for (int i = 0; i < bleWakeAddrCount; i++) {
       if (strcasecmp(devAddr, bleWakeAddrs[i]) == 0) {
         bleLastSeen = millis();
         bleSeenEver = true;
+        size_t j = 0;
+        for (; j < sizeof(bleWakeSource.mac) - 1 && devAddr[j]; j++) {
+          bleWakeSource.mac[j] = (char)tolower((unsigned char)devAddr[j]);
+        }
+        bleWakeSource.mac[j] = 0;
+        if (!nameStr.empty()) {
+          strncpy(bleWakeSource.advName, nameStr.c_str(),
+                  sizeof(bleWakeSource.advName) - 1);
+          bleWakeSource.advName[sizeof(bleWakeSource.advName) - 1] = 0;
+        } else {
+          bleWakeSource.advName[0] = 0;
+        }
+        bleWakeSource.cod = 0;
+        bleWakeSource.isBle = true;
+        bleWakeSource.isRandomAddr = (dev->getAddress().getType() & 0x01) != 0;
         break;
       }
     }
@@ -62,8 +88,19 @@ void wakeUpdateControllers() {
     bleWakeAddrs[0][sizeof(bleWakeAddrs[0]) - 1] = 0;
     bleWakeAddrCount = 1;
   }
+  bleBlockedAddrCount = 0;
+  for (const auto &b : config.blocklist) {
+    if (bleBlockedAddrCount >= MAX_BLE_BLOCKED_ADDRS) break;
+    if (wakeValidMac(b.mac)) {
+      strncpy(bleBlockedAddrs[bleBlockedAddrCount], b.mac.c_str(),
+              sizeof(bleBlockedAddrs[0]) - 1);
+      bleBlockedAddrs[bleBlockedAddrCount][sizeof(bleBlockedAddrs[0]) - 1] = 0;
+      bleBlockedAddrCount++;
+    }
+  }
   portEXIT_CRITICAL(&bleWakeMux);
-  Serial.printf("[BLE ] updated wake controller(s): %d active\n", bleWakeAddrCount);
+  Serial.printf("[BLE ] updated wake controller(s): %d active, %d blocked\n",
+                bleWakeAddrCount, bleBlockedAddrCount);
 }
 
 bool wakeBegin() {
@@ -96,7 +133,12 @@ void wakeStop() {
     }
     NimBLEDevice::deinit(true);
     bleInitialized = false;
+    portENTER_CRITICAL(&bleWakeMux);
     bleSeenEver = false;
+    bleLastSeen = 0;
+    memset(&bleWakeSource, 0, sizeof(bleWakeSource));
+    bleWakeSource.isBle = true;
+    portEXIT_CRITICAL(&bleWakeMux);
     Serial.println("[BLE ] NimBLE stack deinitialized and radio stopped");
   }
 }
@@ -116,10 +158,14 @@ void wakeSetConnectable(bool on) {
   }
 }
 
-bool wakeSeen(unsigned long *lastSeenMs) {
-  if (!bleSeenEver) return false;
+bool wakeSeen(unsigned long *lastSeenMs, WakeSource *source) {
+  bool seen;
+  portENTER_CRITICAL(&bleWakeMux);
+  seen = bleSeenEver;
   if (lastSeenMs) *lastSeenMs = bleLastSeen;
-  return true;
+  if (source) *source = bleWakeSource;
+  portEXIT_CRITICAL(&bleWakeMux);
+  return seen;
 }
 
 // --- Portal: BLE device discovery ---

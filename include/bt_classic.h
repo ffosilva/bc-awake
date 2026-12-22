@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <vector>
+#include "wake.h"
 
 
 // Raw-HCI (VHCI) Dual-Mode Bluetooth layer (Classic BR/EDR + BLE passive scan).
@@ -37,12 +38,13 @@ void btLoop();
 // ---- Normal mode: bound-controller presence -------------------------------
 void btSetWakeAddrs(const std::vector<String> &addrs);
 void btSetWakeAddr(const String &addr);
+void btSetBlocklist(const std::vector<String> &addrs);
 void btSetWakeAny(bool on);
 bool btIsControllerCod(uint32_t cod);
 // True if any bound controller (or eligible controller when wakeAny is on) has
 // ever paged/directed-advertised to us;
 // *lastSeenMs = millis() of the most recent sighting.
-bool btWakeSeen(unsigned long *lastSeenMs);
+bool btWakeSeen(unsigned long *lastSeenMs, WakeSource *source = nullptr);
 
 // ---- Portal: interactive listener ----------------------------------------
 struct BtListenerResult {
@@ -50,13 +52,17 @@ struct BtListenerResult {
   char     addr[18];
   char     name[33];
   uint32_t cod;
+  bool     isBle;
+  bool     isRandomAddr;
 };
 
 void             btListenerStart();
 void             btListenerStop();
 bool             btListenerIsActive();
 BtListenerResult btListenerGetStatus();
-String           btResolveHeuristicName(const char *mac, uint32_t cod);
+String           btResolveHeuristicName(const char *mac, uint32_t cod,
+                                        bool isBle = false,
+                                        bool isRandomAddr = false);
 
 // ---- Portal: device discovery ---------------------------------------------
 struct BtDev {

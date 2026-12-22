@@ -2,6 +2,7 @@
 #include <driver/gpio.h>
 #include <esp_system.h>
 #include "wake.h"
+#include "bt_identify.h"
 #include "network_wake.h"
 #include "board.h"
 #include "config.h"
@@ -55,6 +56,7 @@ static unsigned long boardSenseChange  = 0;
 static bool          wakeActive        = false;
 static bool          radiosActive      = false;
 static unsigned long wakeInhibitUntil  = 0;      // wakes ignored until this
+static bool          wakeCooldownArmed = false;
 
 // --- Misc timers ---
 static unsigned long bootStart    = 0;
@@ -235,11 +237,13 @@ static void powerOff(const char *reason, unsigned long now) {
   psuOff();
   pwrBtnRelease("powering off");
   wakeInhibitUntil = now + WAKE_WAKE_COOLDOWN_MS;
+  wakeCooldownArmed = true;
   setState(STATE_OFF);
 }
 
 void armWakeCooldown(unsigned long durationMs) {
   wakeInhibitUntil = millis() + durationMs;
+  wakeCooldownArmed = true;
   Serial.printf("[ACT ] wake cooldown armed for %lu ms\n", durationMs);
 }
 
@@ -497,9 +501,36 @@ static void normalLoop() {
   // --- Controller wake ("machine follows controller") ---
   wakeLoop();
   unsigned long wakeLast = 0;
-  bool wakePresent = wakeSeen(&wakeLast) && (now - wakeLast) < WAKE_PRESENCE_TIMEOUT_MS;
-  bool wakeInhibited = ((int32_t)(wakeInhibitUntil - now) > 0) || portalIsPairingActive() || g_setupMode;
+  WakeSource wakeSrc = {};
+  bool wakeSeenNow = wakeSeen(&wakeLast, &wakeSrc);
+  bool cooldownActive = (int32_t)(wakeInhibitUntil - now) > 0;
+  bool sightingAfterCooldown = !wakeCooldownArmed || (int32_t)(wakeLast - wakeInhibitUntil) >= 0;
+  if (wakeCooldownArmed && !cooldownActive &&
+      (int32_t)(now - wakeInhibitUntil) > (int32_t)WAKE_PRESENCE_TIMEOUT_MS) {
+    wakeCooldownArmed = false;
+  }
+  bool wakePresent = wakeSeenNow && (now - wakeLast) < WAKE_PRESENCE_TIMEOUT_MS &&
+                     sightingAfterCooldown;
+  bool wakeInhibited = cooldownActive || portalIsPairingActive() || g_setupMode;
   if (state == STATE_OFF && wakePresent && !wakeInhibited) {
+    if (wakeSrc.mac[0] != '\0') {
+      String label;
+      for (const auto &c : config.controllers) {
+        if (c.mac.equalsIgnoreCase(wakeSrc.mac) &&
+            !isGenericControllerName(c.name)) {
+          label = c.name;
+          break;
+        }
+      }
+      if (label.isEmpty()) {
+        label = btIdentifyDevice(wakeSrc.mac, wakeSrc.cod, wakeSrc.advName,
+                                 wakeSrc.isBle, wakeSrc.isRandomAddr);
+      }
+      const char *transport = wakeSrc.isBle ? "ble" : "classic";
+      recordWakeHistory(wakeSrc.mac, label, transport, wakeSrc.cod);
+      Serial.printf("[WAKE] source=%s (%s, %s, cod=0x%06X)\n",
+                    wakeSrc.mac, label.c_str(), transport, (unsigned)wakeSrc.cod);
+    }
     powerOn("controller present", now);
   }
 

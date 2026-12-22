@@ -199,6 +199,17 @@
       font-weight: normal;
     }
 
+    .tag.tr {
+      border-color: var(--accent);
+      color: var(--accent2);
+    }
+
+    .tag.blocked {
+      border-color: #662222;
+      color: var(--err);
+      margin-left: 0;
+    }
+
     .help {
       color: var(--muted);
       font-size: 12px;
@@ -309,6 +320,27 @@
       overflow: hidden;
       text-overflow: ellipsis;
       font-size: 14px;
+    }
+
+    .ctrl-title {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .ctrl-name {
+      font-weight: bold;
+      font-size: 14px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+    }
+
+    .ctrl-title .tag {
+      flex-shrink: 0;
+      margin-left: 0;
     }
 
     .ctrl-info small {
@@ -590,6 +622,38 @@
         </div>
         <div class="msg" id="dev-msg"></div>
       </div>
+
+      <!-- Recent Bluetooth wakes card (all targets) -->
+      <div class="card" id="card-wake-history">
+        <div style="font-size:15px;font-weight:bold">Recent Bluetooth wakes</div>
+        <div class="sub" style="margin:6px 0 12px">
+          Last 5 unique Bluetooth devices that turned the board on (newest first).
+        </div>
+        <div id="wake-hist-list"></div>
+        <div id="wake-hist-empty" class="help" style="margin-bottom:0">No Bluetooth wakes recorded yet.</div>
+        <div class="msg" id="wake-hist-msg"></div>
+      </div>
+
+      <!-- Blocked devices card (all targets) -->
+      <div class="card" id="card-blocklist">
+        <div style="font-size:15px;font-weight:bold">Blocked devices</div>
+        <div class="sub" style="margin:6px 0 12px">
+          Devices listed here will never wake the board. Up to 16 devices supported.
+        </div>
+        <div id="blocklist-list"></div>
+        <div id="blocklist-empty" class="help" style="margin-bottom:12px">No devices blocked.</div>
+        <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--card-border)">
+          <label for="block-manual">Block MAC manually</label>
+          <div style="display:flex;gap:8px;margin-top:4px">
+            <input id="block-manual" placeholder="aa:bb:cc:dd:ee:ff" autocapitalize="off" style="flex:1" />
+            <button id="btn-block-manual" class="btn-danger" style="margin:0;width:auto;padding:0 16px">Block</button>
+          </div>
+        </div>
+        <div class="help" style="margin-top:10px">
+          Note: some BLE devices (such as phones) rotate random MAC addresses, so blocking a single random MAC may not permanently stop them from waking the board.
+        </div>
+        <div class="msg" id="blocklist-msg"></div>
+      </div>
     </div>
 
     <!-- Panel 2: Network -->
@@ -778,6 +842,7 @@
         <input id="detected-name" placeholder="e.g. Living Room DualSense" />
 
         <button id="modal-save-btn">Save controller</button>
+        <div class="msg" id="modal-save-msg"></div>
         <button id="modal-retry-btn" class="secondary" style="margin-top:8px">Try again</button>
       </div>
 
@@ -799,6 +864,7 @@
   <script>
     let token = null;
     let selected = null;
+    let selectedName = "";
     let pollTimer = null;
     let listenTimer = null;
     let needsHost = true;
@@ -807,6 +873,8 @@
     let mode = "classic";
     let isSetupMode = false;
     let boundControllers = [];
+    let wakeHistory = [];
+    let blocklist = [];
     let detectedMac = "";
     let editingMac = null;
     let currentBoardState = "OFF";
@@ -861,8 +929,12 @@
       }
 
       const ctrlCount = (st.controllers || []).length;
-      if (ctrlCount === 0 && mode === "classic" && !st.wakeAnyController) {
-        notices.push("No controllers bound. Bluetooth wake will remain inactive until a controller is added.");
+      if (ctrlCount === 0) {
+        if (mode === "classic" && !st.wakeAnyController) {
+          notices.push("No controllers bound. Bluetooth wake will remain inactive until a controller is added.");
+        } else if (mode !== "classic") {
+          notices.push("No controller selected. Bluetooth wake will remain inactive until a controller is selected.");
+        }
       }
 
       badge.classList.toggle("hidden", !hasAdapterWarning);
@@ -1124,7 +1196,11 @@
         }
 
         boundControllers = st.controllers || [];
+        wakeHistory = st.wakeHistory || [];
+        blocklist = st.blocklist || [];
         renderBoundList();
+        renderWakeHistory();
+        renderBlocklist();
         renderWarnings(st);
         await loadNetworkSettings();
       } catch (e) { /* ignore */ }
@@ -1200,10 +1276,20 @@
           currentHostAddr = st.hostAddr;
           $("host").value = st.hostAddr;
         }
+        $("subtitle").textContent = st.wakeAddr ? ("Configured: " + st.wakeAddr) : "Setup portal";
+        if (mode !== "classic" && !st.wakeAddr) {
+          selected = null;
+          selectedName = "";
+          refreshBleSel();
+        }
         wakeAnySaved = !!st.wakeAnyController;
         updateWakeAnyUi(wakeAnySaved);
         boundControllers = st.controllers || [];
+        wakeHistory = st.wakeHistory || [];
+        blocklist = st.blocklist || [];
         renderBoundList();
+        renderWakeHistory();
+        renderBlocklist();
         renderWarnings(st);
       } catch (e) { /* ignore */ }
     }
@@ -1309,6 +1395,141 @@
       }
     }
 
+    // --- Recent Bluetooth wakes & Blocklist ---
+    function transportLabel(tr) {
+      if (tr === "classic") return "Classic";
+      if (tr === "ble") return "BLE";
+      return "";
+    }
+
+    function renderWakeHistory() {
+      const listEl = $("wake-hist-list");
+      const emptyEl = $("wake-hist-empty");
+      if (!listEl || !emptyEl) return;
+      listEl.innerHTML = "";
+      emptyEl.classList.toggle("hidden", wakeHistory.length > 0);
+
+      wakeHistory.forEach((entry) => {
+        const item = document.createElement("div");
+        item.className = "ctrl-item";
+        const trText = transportLabel(entry.transport);
+        const tagHtml = trText ? '<span class="tag tr">' + esc(trText) + '</span>' : "";
+        const actionHtml = entry.blocked
+          ? '<span class="tag blocked">Blocked</span>'
+          : '<button class="btn-sm btn-danger btn-block-entry">Block</button>';
+
+        item.innerHTML =
+          '<div class="ctrl-info"><div class="ctrl-title"><span class="ctrl-name">' + esc(entry.name || "Bluetooth Device") + '</span>' + tagHtml + '</div>' +
+          '<small>' + esc(entry.mac) + '</small></div>' +
+          '<div class="ctrl-actions">' + actionHtml + '</div>';
+
+        const blockBtn = item.querySelector(".btn-block-entry");
+        if (blockBtn) {
+          blockBtn.onclick = async () => {
+            const msg = $("wake-hist-msg");
+            if (msg) { msg.className = "msg"; msg.textContent = ""; }
+            try {
+              blockBtn.disabled = true;
+              await api("/api/bt/blocklist/add", "POST", {
+                mac: entry.mac,
+                name: entry.name || "",
+                transport: entry.transport || "",
+                cod: entry.cod || 0,
+              });
+              if (editingMac === entry.mac) editingMac = null;
+              await refreshControllers();
+              if (msg) {
+                msg.className = "msg ok";
+                msg.textContent = "Blocked " + entry.mac + ".";
+              }
+            } catch (e) {
+              if (msg) {
+                msg.className = "msg err";
+                msg.textContent = "Could not block: " + e.message;
+              }
+              blockBtn.disabled = false;
+            }
+          };
+        }
+        listEl.appendChild(item);
+      });
+    }
+
+    function renderBlocklist() {
+      const listEl = $("blocklist-list");
+      const emptyEl = $("blocklist-empty");
+      if (!listEl || !emptyEl) return;
+      listEl.innerHTML = "";
+      emptyEl.classList.toggle("hidden", blocklist.length > 0);
+
+      blocklist.forEach((entry) => {
+        const item = document.createElement("div");
+        item.className = "ctrl-item";
+        const trText = transportLabel(entry.transport);
+        const tagHtml = trText ? '<span class="tag tr">' + esc(trText) + '</span>' : "";
+        item.innerHTML =
+          '<div class="ctrl-info"><div class="ctrl-title"><span class="ctrl-name">' + esc(entry.name || "Blocked Device") + '</span>' + tagHtml + '</div>' +
+          '<small>' + esc(entry.mac) + '</small></div>' +
+          '<div class="ctrl-actions"><button class="btn-sm btn-edit btn-unblock-entry">Unblock</button></div>';
+
+        const unblockBtn = item.querySelector(".btn-unblock-entry");
+        unblockBtn.onclick = async () => {
+          const msg = $("blocklist-msg");
+          if (msg) { msg.className = "msg"; msg.textContent = ""; }
+          try {
+            unblockBtn.disabled = true;
+            await api("/api/bt/blocklist/remove", "POST", { mac: entry.mac });
+            if (editingMac === entry.mac) editingMac = null;
+            await refreshControllers();
+            if (msg) {
+              msg.className = "msg ok";
+              msg.textContent = "Unblocked " + entry.mac + ".";
+            }
+          } catch (e) {
+            if (msg) {
+              msg.className = "msg err";
+              msg.textContent = "Could not unblock: " + e.message;
+            }
+            unblockBtn.disabled = false;
+          }
+        };
+        listEl.appendChild(item);
+      });
+    }
+
+    if ($("btn-block-manual")) {
+      $("btn-block-manual").onclick = async () => {
+        const msg = $("blocklist-msg");
+        if (msg) { msg.className = "msg"; msg.textContent = ""; }
+        const mac = $("block-manual").value.trim().toLowerCase();
+        if (!MAC_RE.test(mac)) {
+          if (msg) {
+            msg.className = "msg err";
+            msg.textContent = "Please enter a valid MAC address (aa:bb:cc:dd:ee:ff).";
+          }
+          return;
+        }
+        try {
+          $("btn-block-manual").disabled = true;
+          await api("/api/bt/blocklist/add", "POST", { mac });
+          $("block-manual").value = "";
+          if (editingMac === mac) editingMac = null;
+          await refreshControllers();
+          if (msg) {
+            msg.className = "msg ok";
+            msg.textContent = "Blocked " + mac + ".";
+          }
+        } catch (e) {
+          if (msg) {
+            msg.className = "msg err";
+            msg.textContent = "Could not block: " + e.message;
+          }
+        } finally {
+          $("btn-block-manual").disabled = false;
+        }
+      };
+    }
+
     // --- Interactive Listener Modal ---
     let listenCountdownTimer = null;
     let listenSecondsLeft = 60;
@@ -1338,6 +1559,8 @@
       $("modal-listen-state").classList.remove("hidden");
       $("modal-detected-state").classList.add("hidden");
       $("modal-timeout-state").classList.add("hidden");
+      const saveMsg = $("modal-save-msg");
+      if (saveMsg) { saveMsg.className = "msg"; saveMsg.textContent = ""; }
 
       listenSecondsLeft = 60;
       if ($("listen-countdown")) $("listen-countdown").textContent = "Listening… 60s remaining";
@@ -1396,6 +1619,8 @@
 
     $("modal-save-btn").onclick = async () => {
       const name = $("detected-name").value.trim() || "Wireless Controller";
+      const saveMsg = $("modal-save-msg");
+      if (saveMsg) { saveMsg.className = "msg"; saveMsg.textContent = ""; }
       try {
         $("modal-save-btn").disabled = true;
         await api("/api/controllers/add", "POST", { mac: detectedMac, name });
@@ -1410,16 +1635,24 @@
           setTimeout(() => { if (msg.textContent.includes("resume in 15 seconds")) msg.textContent = ""; }, 15000);
         }
       } catch (e) {
-        alert("Error saving: " + e.message);
+        if (saveMsg) {
+          saveMsg.className = "msg err";
+          saveMsg.textContent = "Error saving: " + e.message;
+        }
         $("modal-save-btn").disabled = false;
       }
     };
 
     // Manual add
     $("btn-add-manual").onclick = async () => {
+      const msg = $("dev-msg");
+      if (msg) { msg.className = "msg"; msg.textContent = ""; }
       const mac = $("manual").value.trim().toLowerCase();
       if (!MAC_RE.test(mac)) {
-        alert("Please enter a valid MAC address (aa:bb:cc:dd:ee:ff).");
+        if (msg) {
+          msg.className = "msg err";
+          msg.textContent = "Please enter a valid MAC address (aa:bb:cc:dd:ee:ff).";
+        }
         return;
       }
       try {
@@ -1428,7 +1661,10 @@
         $("manual").value = "";
         await refreshControllers();
       } catch (e) {
-        alert("Could not add: " + e.message);
+        if (msg) {
+          msg.className = "msg err";
+          msg.textContent = "Could not add: " + e.message;
+        }
       } finally {
         $("btn-add-manual").disabled = false;
       }
@@ -1461,7 +1697,7 @@
             "<small>" + esc(d.addr) + "</small></div>" +
             '<div class="rssi">' +
             (d.rssi ? rssiBars(d.rssi) + "<br>" + d.rssi + " dBm" : "&nbsp;") + "</div>";
-          el.onclick = () => { selected = d.addr; $("ble-manual").value = ""; refreshBleSel(); };
+          el.onclick = () => { selected = d.addr; selectedName = d.name || ""; $("ble-manual").value = ""; refreshBleSel(); };
           box.appendChild(el);
         }
       } catch (e) {
@@ -1472,6 +1708,7 @@
     $("ble-manual").oninput = () => {
       const v = $("ble-manual").value.trim().toLowerCase();
       selected = MAC_RE.test(v) ? v : null;
+      selectedName = "";
       refreshBleSel();
     };
 
@@ -1489,11 +1726,10 @@
       msg.className = "msg";
       try {
         $("btn-save-ble").disabled = true;
-        await api("/api/select", "POST", { addr: selected });
+        await api("/api/select", "POST", { addr: selected, name: selectedName });
         msg.className = "msg ok";
         msg.textContent = "Saved controller: " + selected;
-        const st = await api("/api/status");
-        if (st.wakeAddr) $("subtitle").textContent = "Configured: " + st.wakeAddr;
+        await refreshControllers();
       } catch (e) {
         msg.className = "msg err";
         msg.textContent = e.message;

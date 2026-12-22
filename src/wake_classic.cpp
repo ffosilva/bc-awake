@@ -41,9 +41,15 @@ void wakeUpdateControllers() {
     addrs.push_back(config.wakeAddr);
   }
   btSetWakeAddrs(addrs);
+  std::vector<String> blocked;
+  for (const auto &b : config.blocklist) {
+    blocked.push_back(b.mac);
+  }
+  btSetBlocklist(blocked);
   btSetWakeAny(config.wakeAnyController);
-  Serial.printf("[BT  ] updated wake controller(s): %d active, wakeAny=%s\n",
-                (int)addrs.size(), config.wakeAnyController ? "ON" : "OFF");
+  Serial.printf("[BT  ] updated wake controller(s): %d active, %d blocked, wakeAny=%s\n",
+                (int)addrs.size(), (int)blocked.size(),
+                config.wakeAnyController ? "ON" : "OFF");
 }
 
 void wakeLoop() {
@@ -58,8 +64,8 @@ void wakeSetConnectable(bool on) {
   btSetConnectable(on);
 }
 
-bool wakeSeen(unsigned long *lastSeenMs) {
-  return btWakeSeen(lastSeenMs);
+bool wakeSeen(unsigned long *lastSeenMs, WakeSource *source) {
+  return btWakeSeen(lastSeenMs, source);
 }
 
 void wakeSetDiscovery(bool on) {

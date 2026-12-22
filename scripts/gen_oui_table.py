@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Generate include/bt_oui_table.h from the IEEE MA-L OUI registry CSV."""
+
+import argparse
+import csv
+import datetime
+import re
+import sys
+from pathlib import Path
+
+MAX_VENDORS = 255
+MAX_ENTRIES = 20000
+
+SAMPLE_OUIS = [
+    "98B6E9",
+    "B4CD27",
+    "C42AD0",
+    "001BFB",
+    "E417D8",
+    "5CBA37",
+    "0050F2",
+    "00504F2",
+]
+
+# Ordered brand rules: first regex match against Organization Name wins.
+# Tuple: (regex_pattern, display_name, controller_label_or_None, gaming_only)
+BRAND_RULES = [
+    (r"^Sony Interactive Entertainment", "Sony", "PlayStation Controller", True),
+    (r"^Nintendo", "Nintendo", "Nintendo Switch Controller", True),
+    (r"^Valve Corporation", "Valve", "Valve Controller", True),
+    (r"8bitdo", "8BitDo", "8BitDo Controller", True),
+    (r"^Microsoft", "Microsoft", "Xbox Wireless Controller", False),
+    (r"^Sony\b", "Sony", None, False),
+    (r"^Apple,? Inc", "Apple", None, False),
+    (r"^Samsung Electronics", "Samsung", None, False),
+    (r"^Google\b", "Google", None, False),
+    (r"^Logitech", "Logitech", None, False),
+    (r"^Razer", "Razer", None, False),
+    (r"^SteelSeries", "SteelSeries", None, False),
+    (r"^Corsair", "Corsair", None, False),
+    (r"^Bose Corporation", "Bose", None, False),
+    (r"^Sennheiser", "Sennheiser", None, False),
+    (r"^Harman", "Harman/JBL", None, False),
+    (r"^GN (Netcom|Audio)", "Jabra", None, False),
+    (r"^Anker", "Anker", None, False),
+    (r"^(Beijing )?Xiaomi", "Xiaomi", None, False),
+    (r"^OnePlus", "OnePlus", None, False),
+    (r"^Huawei", "Huawei", None, False),
+    (r"^Lenovo", "Lenovo", None, False),
+    (r"^(HP Inc|Hewlett[ -]Packard)", "HP", None, False),
+    (r"^Dell Inc", "Dell", None, False),
+    (r"^ASUSTek", "Asus", None, False),
+    (r"^Intel Corporat", "Intel", None, False),
+    (r"^Realtek", "Realtek", None, False),
+    (r"^Espressif", "Espressif", None, False),
+    (r"^Nordic Semiconductor", "Nordic", None, False),
+    (r"^Texas Instruments", "Texas Instruments", None, False),
+    (r"^Qualcomm", "Qualcomm", None, False),
+    (r"^Broadcom", "Broadcom", None, False),
+    (r"^(Hon Hai|Foxconn)", "Foxconn", None, False),
+    (r"^Alps (Alpine|Electric)", "Alps", None, False),
+    (r"^AzureWave", "AzureWave", None, False),
+    (r"^(Liteon|Lite-On)", "Lite-On", None, False),
+    (r"^Motorola Mobility", "Motorola", None, False),
+    (r"^LG Electronics", "LG", None, False),
+    (r"^Amazon Technologies", "Amazon", None, False),
+    (r"^Garmin", "Garmin", None, False),
+    (r"^Fitbit", "Fitbit", None, False),
+    (r"^Plantronics", "Poly", None, False),
+    (r"^Bang & Olufsen", "B&O", None, False),
+    (r"^Skullcandy", "Skullcandy", None, False),
+]
+
+
+def c_str(val):
+    """Return a C string literal or nullptr."""
+    if val is None:
+        return "nullptr"
+    escaped = val.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", required=True, help="Path to IEEE oui.csv")
+    parser.add_argument("--output", required=True, help="Output header path")
+    args = parser.parse_args()
+
+    if len(BRAND_RULES) > MAX_VENDORS:
+        print(
+            f"Error: vendor count {len(BRAND_RULES)} exceeds {MAX_VENDORS}",
+            file=sys.stderr,
+        )
+        return 1
+
+    compiled_rules = [
+        (re.compile(pat, re.IGNORECASE), name, ctrl_lbl, gaming_only)
+        for pat, name, ctrl_lbl, gaming_only in BRAND_RULES
+    ]
+
+    oui_to_vendor = {}
+    all_registry_orgs = {}
+    brand_counts = [0] * len(compiled_rules)
+
+    with open(args.input, "r", encoding="utf-8", errors="replace", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            if row.get("Registry", "").strip() != "MA-L":
+                continue
+            assignment = row.get("Assignment", "").strip().upper()
+            org = row.get("Organization Name", "").strip()
+            if not re.fullmatch(r"[0-9A-F]{6}", assignment):
+                continue
+            all_registry_orgs[assignment] = org
+            oui24 = int(assignment, 16)
+            if oui24 in oui_to_vendor:
+                continue
+            for idx, (rx, _, _, _) in enumerate(compiled_rules):
+                if rx.search(org):
+                    oui_to_vendor[oui24] = idx
+                    brand_counts[idx] += 1
+                    break
+
+    if len(oui_to_vendor) > MAX_ENTRIES:
+        print(
+            f"Error: entry count {len(oui_to_vendor)} exceeds {MAX_ENTRIES}",
+            file=sys.stderr,
+        )
+        return 1
+
+    sorted_entries = sorted(oui_to_vendor.items(), key=lambda kv: kv[0])
+    generated_at = datetime.datetime.now(datetime.timezone.utc).strftime(
+        "%Y-%m-%d"
+    )
+
+    lines = [
+        "#pragma once",
+        "",
+        "// Auto-generated by scripts/gen_oui_table.py from IEEE MA-L OUI registry",
+        f"// Source: https://standards-oui.ieee.org/oui/oui.csv (generated {generated_at})",
+        f"// Vendors: {len(compiled_rules)}, OUI entries: {len(sorted_entries)}",
+        "",
+        "#include <stddef.h>",
+        "#include <stdint.h>",
+        "",
+        "struct BtOuiVendor {",
+        "  const char *name;",
+        "  const char *controllerLabel;",
+        "  bool gamingOnly;",
+        "};",
+        "",
+        "static const BtOuiVendor kBtOuiVendors[] = {",
+    ]
+    for _, name, ctrl_lbl, gaming_only in compiled_rules:
+        go_lit = "true" if gaming_only else "false"
+        lines.append(f"    {{{c_str(name)}, {c_str(ctrl_lbl)}, {go_lit}}},")
+    lines.append("};")
+    lines.append("")
+    lines.append("// Packed (oui24 << 8) | vendorIndex, sorted ascending by OUI.")
+    lines.append("static const uint32_t kBtOuiTable[] = {")
+
+    for i in range(0, len(sorted_entries), 6):
+        chunk = sorted_entries[i : i + 6]
+        vals = ", ".join(
+            f"0x{((oui24 << 8) | (vidx & 0xFF)):08X}u" for oui24, vidx in chunk
+        )
+        lines.append(f"    {vals},")
+
+    lines.append("};")
+    lines.append("")
+    lines.append(
+        "static const size_t kBtOuiTableLen = sizeof(kBtOuiTable) / sizeof(kBtOuiTable[0]);"
+    )
+    lines.append("")
+
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(lines), encoding="utf-8")
+
+    print("Brand OUI counts:")
+    for idx, (_, name, ctrl_lbl, _) in enumerate(compiled_rules):
+        suffix = f" ({ctrl_lbl})" if ctrl_lbl else ""
+        print(f"  {name}{suffix}: {brand_counts[idx]}")
+    print(f"Total OUI entries: {len(sorted_entries)}")
+    print("Sample OUIs:")
+    for sample in SAMPLE_OUIS:
+        s = sample.strip().upper()
+        if not re.fullmatch(r"[0-9A-F]{6}", s):
+            print(f"  {sample}: INVALID (skipped)")
+            continue
+        org = all_registry_orgs.get(s, "(not found in MA-L registry)")
+        oui24 = int(s, 16)
+        vidx = oui_to_vendor.get(oui24)
+        matched = compiled_rules[vidx][1] if vidx is not None else "unmatched"
+        print(f"  {s}: org={org!r} -> brand={matched}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

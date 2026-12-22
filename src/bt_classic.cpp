@@ -1,4 +1,5 @@
 #include "bt_classic.h"
+#include "bt_identify.h"
 
 #include <esp_bt.h>
 #include <esp_mac.h>
@@ -163,11 +164,24 @@ static portMUX_TYPE stMux = portMUX_INITIALIZER_UNLOCKED;
 static const int MAX_WAKE_ADDRS = 8;
 static uint8_t   wakeAddrs[MAX_WAKE_ADDRS][6];  // HCI (little-endian) order
 static int       wakeAddrCount = 0;
+static const int MAX_BLOCKED_ADDRS = 16;
+static uint8_t   blockedAddrs[MAX_BLOCKED_ADDRS][6];  // HCI (little-endian) order
+static int       blockedAddrCount = 0;
 static bool      wakeAny       = false;
 static volatile bool          wakeSeenEver = false;
 static volatile unsigned long wakeLastSeen = 0;
+static WakeSource             wakeLastSource = {};
 
-static BtListenerResult listenerResult = {false, "", "", 0};
+static bool isBlockedLe(const uint8_t *le) {
+  for (int i = 0; i < blockedAddrCount; i++) {
+    if (memcmp(le, blockedAddrs[i], 6) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static BtListenerResult listenerResult = {};
 static volatile bool    listenerActive = false;
 
 static const unsigned long BLE_DIRECT_REARM_MS = 1000;
@@ -205,6 +219,34 @@ static void parseMac(const String &mac, uint8_t *out) {
   for (int i = 0; i < 6; i++) {
     out[i] = (uint8_t)strtoul(mac.substring(i * 3, i * 3 + 2).c_str(), nullptr, 16);
   }
+}
+
+static int hexNibble(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+// Parse "aa:bb:cc:dd:ee:ff" directly into HCI little-endian order with zero heap
+// allocations (safe to call before entering a spinlock critical section).
+static bool parseMacLe(const char *mac, uint8_t outLe[6]) {
+  if (!mac) return false;
+  for (int i = 0; i < 17; i++) {
+    if (mac[i] == '\0') return false;
+    if (i % 3 == 2) {
+      if (mac[i] != ':') return false;
+    } else if (hexNibble(mac[i]) < 0) {
+      return false;
+    }
+  }
+  if (mac[17] != '\0') return false;
+  for (int i = 0; i < 6; i++) {
+    int hi = hexNibble(mac[i * 3]);
+    int lo = hexNibble(mac[i * 3 + 1]);
+    outLe[5 - i] = (uint8_t)((hi << 4) | lo);
+  }
+  return true;
 }
 
 // HCI carries bd_addr little-endian; render it as aa:bb:cc:dd:ee:ff.
@@ -291,10 +333,12 @@ static bool adHasGamepadAppearance(const uint8_t *ad, int len) {
   return false;
 }
 
-static void handleBleAdv(const uint8_t *addrLe, bool isDirected,
-                         const uint8_t *adData, int adLen, int rssi) {
+static void handleBleAdv(const uint8_t *addrLe, uint8_t addrType,
+                         bool isDirected, const uint8_t *adData, int adLen,
+                         int rssi) {
   char fromAddr[18];
   leToStr(addrLe, fromAddr);
+  bool isRandomAddr = (addrType & 0x01) != 0;
   char name[33] = {0};
   if (adData && adLen > 0) {
     eirName(adData, adLen, name, sizeof(name));
@@ -304,22 +348,41 @@ static void handleBleAdv(const uint8_t *addrLe, bool isDirected,
                          : false;
 
   bool isWake = false;
+  bool isBlocked = false;
   bool shouldListen = false;
 
   portENTER_CRITICAL(&stMux);
   if (!listenerActive) {
-    for (int i = 0; i < wakeAddrCount; i++) {
-      if (memcmp(addrLe, wakeAddrs[i], 6) == 0) {
+    if (isBlockedLe(addrLe)) {
+      isBlocked = true;
+    } else {
+      for (int i = 0; i < wakeAddrCount; i++) {
+        if (memcmp(addrLe, wakeAddrs[i], 6) == 0) {
+          wakeLastSeen = millis();
+          wakeSeenEver = true;
+          strncpy(wakeLastSource.mac, fromAddr, sizeof(wakeLastSource.mac) - 1);
+          wakeLastSource.mac[sizeof(wakeLastSource.mac) - 1] = 0;
+          strncpy(wakeLastSource.advName, name, sizeof(wakeLastSource.advName) - 1);
+          wakeLastSource.advName[sizeof(wakeLastSource.advName) - 1] = 0;
+          wakeLastSource.cod = 0;
+          wakeLastSource.isBle = true;
+          wakeLastSource.isRandomAddr = isRandomAddr;
+          isWake = true;
+          break;
+        }
+      }
+      if (!isWake && wakeAny && isDirected) {
         wakeLastSeen = millis();
         wakeSeenEver = true;
+        strncpy(wakeLastSource.mac, fromAddr, sizeof(wakeLastSource.mac) - 1);
+        wakeLastSource.mac[sizeof(wakeLastSource.mac) - 1] = 0;
+        strncpy(wakeLastSource.advName, name, sizeof(wakeLastSource.advName) - 1);
+        wakeLastSource.advName[sizeof(wakeLastSource.advName) - 1] = 0;
+        wakeLastSource.cod = 0;
+        wakeLastSource.isBle = true;
+        wakeLastSource.isRandomAddr = isRandomAddr;
         isWake = true;
-        break;
       }
-    }
-    if (!isWake && wakeAny && isDirected) {
-      wakeLastSeen = millis();
-      wakeSeenEver = true;
-      isWake = true;
     }
   } else if (isDirected || isGamepadAd) {
     if (!listenerResult.detected || strcmp(listenerResult.addr, fromAddr) == 0) {
@@ -328,6 +391,8 @@ static void handleBleAdv(const uint8_t *addrLe, bool isDirected,
       strncpy(listenerResult.addr, fromAddr, sizeof(listenerResult.addr) - 1);
       listenerResult.addr[sizeof(listenerResult.addr) - 1] = 0;
       listenerResult.cod = 0;
+      listenerResult.isBle = true;
+      listenerResult.isRandomAddr = isRandomAddr;
       if (name[0]) {
         strncpy(listenerResult.name, name, sizeof(listenerResult.name) - 1);
         listenerResult.name[sizeof(listenerResult.name) - 1] = 0;
@@ -355,7 +420,7 @@ static void handleBleAdv(const uint8_t *addrLe, bool isDirected,
       lastBleLogMs = now;
       Serial.printf("[BT  ] BLE %s from %s (rssi=%d, wake match: %s)\n",
                     isDirected ? "ADV_DIRECT_IND" : "ADV",
-                    fromAddr, rssi, isWake ? "YES" : "NO");
+                    fromAddr, rssi, isBlocked ? "BLOCKED" : (isWake ? "YES" : "NO"));
     }
   }
 }
@@ -445,24 +510,41 @@ static int onHostRecv(uint8_t *data, uint16_t len) {
     case EVT_CONN_REQUEST:
       if (plen >= 10) {
         bool isWake = false;
+        bool isBlocked = false;
         char fromAddr[18];
         leToStr(p, fromAddr);
         uint32_t cod = p[6] | (p[7] << 8) | (p[8] << 16);
 
         portENTER_CRITICAL(&stMux);
         if (!listenerActive) {
-          for (int i = 0; i < wakeAddrCount; i++) {
-            if (memcmp(p, wakeAddrs[i], 6) == 0) {
+          if (isBlockedLe(p)) {
+            isBlocked = true;
+          } else {
+            for (int i = 0; i < wakeAddrCount; i++) {
+              if (memcmp(p, wakeAddrs[i], 6) == 0) {
+                wakeLastSeen = millis();
+                wakeSeenEver = true;
+                strncpy(wakeLastSource.mac, fromAddr, sizeof(wakeLastSource.mac) - 1);
+                wakeLastSource.mac[sizeof(wakeLastSource.mac) - 1] = 0;
+                wakeLastSource.advName[0] = 0;
+                wakeLastSource.cod = cod;
+                wakeLastSource.isBle = false;
+                wakeLastSource.isRandomAddr = false;
+                isWake = true;
+                break;
+              }
+            }
+            if (!isWake && wakeAny && btIsControllerCod(cod)) {
               wakeLastSeen = millis();
               wakeSeenEver = true;
+              strncpy(wakeLastSource.mac, fromAddr, sizeof(wakeLastSource.mac) - 1);
+              wakeLastSource.mac[sizeof(wakeLastSource.mac) - 1] = 0;
+              wakeLastSource.advName[0] = 0;
+              wakeLastSource.cod = cod;
+              wakeLastSource.isBle = false;
+              wakeLastSource.isRandomAddr = false;
               isWake = true;
-              break;
             }
-          }
-          if (!isWake && wakeAny && btIsControllerCod(cod)) {
-            wakeLastSeen = millis();
-            wakeSeenEver = true;
-            isWake = true;
           }
         }
 
@@ -471,6 +553,8 @@ static int onHostRecv(uint8_t *data, uint16_t len) {
         strncpy(listenerResult.addr, fromAddr, sizeof(listenerResult.addr) - 1);
         listenerResult.addr[sizeof(listenerResult.addr) - 1] = 0;
         listenerResult.cod = cod;
+        listenerResult.isBle = false;
+        listenerResult.isRandomAddr = false;
         listenerResult.name[0] = 0;
         for (int i = 0; i < MAX_DEVS; i++) {
           if (devs[i].used && strcmp(devs[i].addr, fromAddr) == 0 && devs[i].name[0]) {
@@ -497,7 +581,7 @@ static int onHostRecv(uint8_t *data, uint16_t len) {
         params[6] = REJECT_UNACCEPTABLE_ADDR;
         enqueue(OP_REJECT_CONN_REQ, params, sizeof(params));
         Serial.printf("[BT  ] Connection_Request from %s (cod=0x%06X, wake match: %s, rejecting)\n",
-                      fromAddr, (unsigned)cod, isWake ? "YES" : "NO");
+                      fromAddr, (unsigned)cod, isBlocked ? "BLOCKED" : (isWake ? "YES" : "NO"));
       }
       break;
 
@@ -548,12 +632,13 @@ static int onHostRecv(uint8_t *data, uint16_t len) {
         for (uint8_t r = 0; r < numReports; r++) {
           if (off + 10 > plen) break;
           uint8_t evtType = p[off];
+          uint8_t addrType = p[off + 1];
           const uint8_t *addrLe = &p[off + 2];
           uint8_t dlen = p[off + 8];
           if (off + 10 + dlen > plen) break;
           const uint8_t *adData = &p[off + 9];
           int rssi = (int8_t)p[off + 9 + dlen];
-          handleBleAdv(addrLe, evtType == LE_ADV_DIRECT_IND, adData, dlen, rssi);
+          handleBleAdv(addrLe, addrType, evtType == LE_ADV_DIRECT_IND, adData, dlen, rssi);
           off += 10 + dlen;
         }
       } else if (subevent == LE_SUBEVT_DIR_ADV_REPORT) {
@@ -561,13 +646,14 @@ static int onHostRecv(uint8_t *data, uint16_t len) {
         int off = 2;
         for (uint8_t r = 0; r < numReports; r++) {
           if (off + 16 > plen) break;
+          uint8_t addrType = p[off + 1];
           const uint8_t *addrLe = &p[off + 2];
           uint8_t directAddrType = p[off + 8];
           const uint8_t *directAddrLe = &p[off + 9];
           int rssi = (int8_t)p[off + 15];
           bool directedToUs = (directAddrType == 0x00 || directAddrType == 0x02) &&
                               (memcmp(directAddrLe, currentHostMacLe, 6) == 0);
-          handleBleAdv(addrLe, directedToUs, nullptr, 0, rssi);
+          handleBleAdv(addrLe, addrType, directedToUs, nullptr, 0, rssi);
           off += 16;
         }
       }
@@ -725,6 +811,9 @@ void btEnd() {
     bleRearmPending = false;
     bleRearmAt = 0;
     bleSilentScanAcks = 0;
+    wakeSeenEver = false;
+    wakeLastSeen = 0;
+    memset(&wakeLastSource, 0, sizeof(wakeLastSource));
     portEXIT_CRITICAL(&stMux);
     esp_bt_controller_disable();
     esp_bt_controller_deinit();
@@ -754,27 +843,45 @@ void btSetConnectable(bool on) {
 }
 
 void btSetWakeAddrs(const std::vector<String> &addrs) {
-  portENTER_CRITICAL(&stMux);
-  wakeAddrCount = 0;
+  uint8_t tmp[MAX_WAKE_ADDRS][6];
+  int count = 0;
   for (const auto &addr : addrs) {
-    if (wakeAddrCount >= MAX_WAKE_ADDRS) break;
-    if (btValidMac(addr)) {
-      uint8_t be[6];
-      parseMac(addr, be);
-      for (int i = 0; i < 6; i++) {
-        wakeAddrs[wakeAddrCount][i] = be[5 - i];  // -> HCI order
-      }
-      wakeAddrCount++;
+    if (count >= MAX_WAKE_ADDRS) break;
+    if (parseMacLe(addr.c_str(), tmp[count])) {
+      count++;
     }
   }
+  portENTER_CRITICAL(&stMux);
+  wakeAddrCount = count;
+  if (count > 0) {
+    memcpy(wakeAddrs, tmp, (size_t)count * 6);
+  }
   portEXIT_CRITICAL(&stMux);
-  Serial.printf("[BT  ] set %d wake controller address(es)\n", wakeAddrCount);
+  Serial.printf("[BT  ] set %d wake controller address(es)\n", count);
 }
 
 void btSetWakeAddr(const String &addr) {
   std::vector<String> addrs;
   if (!addr.isEmpty()) addrs.push_back(addr);
   btSetWakeAddrs(addrs);
+}
+
+void btSetBlocklist(const std::vector<String> &addrs) {
+  uint8_t tmp[MAX_BLOCKED_ADDRS][6];
+  int count = 0;
+  for (const auto &addr : addrs) {
+    if (count >= MAX_BLOCKED_ADDRS) break;
+    if (parseMacLe(addr.c_str(), tmp[count])) {
+      count++;
+    }
+  }
+  portENTER_CRITICAL(&stMux);
+  blockedAddrCount = count;
+  if (count > 0) {
+    memcpy(blockedAddrs, tmp, (size_t)count * 6);
+  }
+  portEXIT_CRITICAL(&stMux);
+  Serial.printf("[BT  ] set %d blocked address(es)\n", count);
 }
 
 void btSetWakeAny(bool on) {
@@ -792,17 +899,19 @@ bool btIsControllerCod(uint32_t cod) {
   return (sub == 0x01) || (sub == 0x02) || (minor == 0x00);
 }
 
-bool btWakeSeen(unsigned long *lastSeenMs) {
+bool btWakeSeen(unsigned long *lastSeenMs, WakeSource *source) {
+  bool seen;
+  portENTER_CRITICAL(&stMux);
+  seen = wakeSeenEver;
   if (lastSeenMs) *lastSeenMs = wakeLastSeen;
-  return wakeSeenEver;
+  if (source) *source = wakeLastSource;
+  portEXIT_CRITICAL(&stMux);
+  return seen;
 }
 
 void btListenerStart() {
   portENTER_CRITICAL(&stMux);
-  listenerResult.detected = false;
-  listenerResult.addr[0] = 0;
-  listenerResult.name[0] = 0;
-  listenerResult.cod = 0;
+  listenerResult = {};
   listenerActive = true;
   if (btUp && connectable) {
     bleRearmPending = true;
@@ -842,47 +951,10 @@ BtListenerResult btListenerGetStatus() {
   return res;
 }
 
-String btResolveHeuristicName(const char *mac, uint32_t cod) {
+String btResolveHeuristicName(const char *mac, uint32_t cod, bool isBle,
+                              bool isRandomAddr) {
   if (!mac || strlen(mac) < 8) return "Wireless Gamepad";
-  String s = mac;
-  s.toLowerCase();
-  String prefix = s.substring(0, 8);  // "aa:bb:cc"
-
-  // Sony Interactive Entertainment OUIs
-  if (prefix == "00:1b:fb" || prefix == "98:b6:e9" || prefix == "fc:62:b9" ||
-      prefix == "00:04:1f" || prefix == "2c:cc:44" || prefix == "70:9e:29" ||
-      prefix == "e8:47:3a" || prefix == "00:26:5c") {
-    return "PlayStation Controller";
-  }
-
-  // Microsoft OUIs
-  if (prefix == "5c:ba:37" || prefix == "7c:ed:8d" || prefix == "98:5f:d3" ||
-      prefix == "28:18:78" || prefix == "00:50:f2" || prefix == "dc:97:ba") {
-    return "Xbox Wireless Controller";
-  }
-
-  // 8BitDo OUIs
-  if (prefix == "e4:17:d8") {
-    return "8BitDo Controller";
-  }
-
-  // Nintendo OUIs
-  if (prefix == "00:21:4d" || prefix == "94:58:cb" || prefix == "00:09:bf" ||
-      prefix == "58:2f:40" || prefix == "e0:e7:51") {
-    return "Nintendo Switch Controller";
-  }
-
-  // Class of Device (CoD)
-  uint8_t major = (cod >> 8) & 0x1F;
-  uint8_t minor = (cod >> 2) & 0x3F;
-  if (major == 0x05) {
-    uint8_t sub = minor & 0x0F;
-    if (sub == 0x02) return "Gamepad";
-    if (sub == 0x01) return "Joystick";
-    return "Wireless Peripheral";
-  }
-
-  return "Wireless Controller";
+  return btIdentifyDevice(mac, cod, nullptr, isBle, isRandomAddr);
 }
 
 

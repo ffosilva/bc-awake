@@ -11,6 +11,7 @@
 #include <esp_random.h>
 
 #include "board.h"
+#include "bt_identify.h"
 #include "config.h"
 #include "version.h"
 #include "wake.h"
@@ -111,6 +112,32 @@ static void handleStatus(AsyncWebServerRequest *req) {
     JsonObject o = arr.add<JsonObject>();
     o["mac"] = c.mac;
     o["name"] = c.name;
+  }
+
+  JsonArray hist = doc["wakeHistory"].to<JsonArray>();
+  for (const auto &e : config.wakeHistory) {
+    JsonObject o = hist.add<JsonObject>();
+    o["mac"] = e.mac;
+    String displayName = e.name;
+    for (const auto &c : config.controllers) {
+      if (c.mac.equalsIgnoreCase(e.mac) && !isGenericControllerName(c.name)) {
+        displayName = c.name;
+        break;
+      }
+    }
+    o["name"] = displayName;
+    o["transport"] = e.transport;
+    o["cod"] = e.cod;
+    o["blocked"] = isMacBlocked(e.mac);
+  }
+
+  JsonArray blk = doc["blocklist"].to<JsonArray>();
+  for (const auto &b : config.blocklist) {
+    JsonObject o = blk.add<JsonObject>();
+    o["mac"] = b.mac;
+    o["name"] = b.name;
+    o["transport"] = b.transport;
+    o["cod"] = b.cod;
   }
 
   String out;
@@ -229,7 +256,8 @@ static void handleSelect(AsyncWebServerRequest *req, JsonVariant &json) {
   String addr;
   if (!readMac(req, json, addr))
     return;
-  setWakeAddr(addr);
+  String name = json.as<JsonObject>()["name"] | "";
+  setWakeAddr(addr, name);
   wakeUpdateControllers();
   Serial.printf("[PORTAL] bound controller %s\n", addr.c_str());
   req->send(200, "application/json", "{\"ok\":true}");
@@ -310,7 +338,8 @@ static void handleListenerStatus(AsyncWebServerRequest *req) {
     doc["mac"] = res.addr;
     String name = res.name;
     if (name.isEmpty()) {
-      name = btResolveHeuristicName(res.addr, res.cod);
+      name = btResolveHeuristicName(res.addr, res.cod, res.isBle,
+                                    res.isRandomAddr);
     }
     doc["name"] = name;
     bool already = false;
@@ -425,6 +454,98 @@ static void handleBtSettings(AsyncWebServerRequest *req, JsonVariant &json) {
   wakeUpdateControllers();
   Serial.printf("[PORTAL] wakeAnyController=%d\n",
                 config.wakeAnyController ? 1 : 0);
+  req->send(200, "application/json", "{\"ok\":true}");
+}
+
+static void handleBlocklistAdd(AsyncWebServerRequest *req, JsonVariant &json) {
+  if (!authed(req)) {
+    sendJsonError(req, 401, "unauthorized");
+    return;
+  }
+  JsonObject o = json.as<JsonObject>();
+  String mac = o["mac"] | o["addr"] | "";
+  mac.trim();
+  mac.toLowerCase();
+  if (!wakeValidMac(mac)) {
+    sendJsonError(req, 400, "invalid address");
+    return;
+  }
+
+  String name = o["name"] | "";
+  String transport = o["transport"] | "";
+  uint32_t cod = (o["cod"] | 0u) & 0xFFFFFFu;
+  name.trim();
+  transport.trim();
+  transport.toLowerCase();
+
+  if (!transport.isEmpty() && transport != "classic" && transport != "ble") {
+    sendJsonError(req, 400, "invalid transport");
+    return;
+  }
+  if (transport.isEmpty() && !wakeNeedsHostAddr()) {
+    transport = "ble";
+  }
+
+  bool alreadyBlocked = isMacBlocked(mac);
+  if (!alreadyBlocked && config.blocklist.size() >= MAX_BLOCKLIST) {
+    sendJsonError(req, 400, "blocklist limit reached (max 16)");
+    return;
+  }
+
+  String histName;
+  for (const auto &e : config.wakeHistory) {
+    if (e.mac.equalsIgnoreCase(mac)) {
+      if (transport.isEmpty()) transport = e.transport;
+      if (cod == 0) cod = e.cod;
+      histName = e.name;
+      break;
+    }
+  }
+
+  if (name.isEmpty() && !alreadyBlocked) {
+    for (const auto &c : config.controllers) {
+      if (c.mac.equalsIgnoreCase(mac) && !isGenericControllerName(c.name)) {
+        name = c.name;
+        break;
+      }
+    }
+    if (name.isEmpty() && !histName.isEmpty()) {
+      name = histName;
+    }
+    if (name.isEmpty()) {
+      name = btIdentifyDevice(mac.c_str(), cod, "", transport == "ble", false);
+    }
+  }
+
+  if (!addBlockedDevice(mac, name, transport, cod)) {
+    sendJsonError(req, 500, "failed to persist blocklist");
+    return;
+  }
+  wakeUpdateControllers();
+  Serial.printf("[PORTAL] blocked device %s (%s)\n", mac.c_str(), name.c_str());
+  req->send(200, "application/json", "{\"ok\":true}");
+}
+
+static void handleBlocklistRemove(AsyncWebServerRequest *req,
+                                  JsonVariant &json) {
+  if (!authed(req)) {
+    sendJsonError(req, 401, "unauthorized");
+    return;
+  }
+  JsonObject o = json.as<JsonObject>();
+  String mac = o["mac"] | o["addr"] | "";
+  mac.trim();
+  mac.toLowerCase();
+  if (!isMacBlocked(mac)) {
+    sendJsonError(req, 404, "device not found in blocklist");
+    return;
+  }
+  if (!removeBlockedDevice(mac)) {
+    sendJsonError(req, 500, "failed to persist blocklist");
+    return;
+  }
+  wakeUpdateControllers();
+  Serial.printf("[PORTAL] unblocked device %s\n", mac.c_str());
   req->send(200, "application/json", "{\"ok\":true}");
 }
 
@@ -629,6 +750,10 @@ static void registerRoutes() {
       new AsyncCallbackJsonWebHandler("/api/bt/host", handleHost));
   server.addHandler(
       new AsyncCallbackJsonWebHandler("/api/bt/settings", handleBtSettings));
+  server.addHandler(new AsyncCallbackJsonWebHandler("/api/bt/blocklist/add",
+                                                    handleBlocklistAdd));
+  server.addHandler(new AsyncCallbackJsonWebHandler("/api/bt/blocklist/remove",
+                                                    handleBlocklistRemove));
   server.addHandler(
       new AsyncCallbackJsonWebHandler("/api/select", handleSelect));
   server.addHandler(
