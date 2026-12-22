@@ -10,7 +10,7 @@ The system SHALL store and retrieve configuration keys from non-volatile storage
 
 #### Scenario: Loading configuration at startup
 - **WHEN** the firmware boots
-- **THEN** the system reads controllers list, hostAddr, passHash, forceSetup, wolEnabled, standbyPortal (using key 'standbyPortal'), wifiSsid, wifiPassword, bc250Mac, gracefulShutdown (using key 'graceful'), wakeAnyController (using key 'wakeAny'), and provisioned (using key 'provisioned') from NVS Preferences, treating an absent key as disabled or false
+- **THEN** the system reads controllers list, hostAddr, passHash, forceSetup, wolEnabled, standbyPortal (using key 'standbyPortal'), wifiSsid, wifiPassword, bc250Mac, gracefulShutdown (using key 'graceful'), wakeAnyController (using key 'wakeAny'), provisioned (using key 'provisioned'), and persistent session hashes (using key 'sessions', retaining up to 5 valid unique 64-character lowercase SHA-256 hex digests in newest-last order) from NVS Preferences, treating absent keys as disabled, false, or empty
 
 #### Scenario: Updating configuration values
 - **WHEN** any configuration setter is called
@@ -19,6 +19,10 @@ The system SHALL store and retrieve configuration keys from non-volatile storage
 #### Scenario: Migrating legacy single controller configuration
 - **WHEN** the firmware boots, the controllers key is absent in NVS, but a legacy wakeAddr key exists
 - **THEN** the system imports the legacy address into the controllers list as a single bound controller and maintains wakeAddr mirroring
+
+#### Scenario: Managing persistent session hashes
+- **WHEN** persistent session hashes are added, removed, cleared, or rotated alongside a password hash change
+- **THEN** the system stores at most 5 unique SHA-256 hex digests under NVS key 'sessions' (evicting the oldest entry on overflow, or replacing a caller's prior hash on re-login), supports removing a single hash or clearing all/other hashes with rollback on NVS failure, and writes session updates before password hash updates within one NVS write session (rolling back in-memory state and attempting best-effort NVS session restoration if password persistence fails)
 
 ### Requirement: Provisioning Status Evaluation
 The system SHALL determine whether the device is fully provisioned based on explicit setup completion or required target-specific parameters.
@@ -40,4 +44,4 @@ The system SHALL clear all persistent configuration keys in non-volatile storage
 
 #### Scenario: Resetting configuration to defaults
 - **WHEN** a configuration reset is triggered
-- **THEN** the system clears all stored keys in the 'bc250' NVS namespace, restores in-memory configuration to default values (empty controllers, empty hostAddr, empty passHash, empty wifiSsid, empty wifiPassword, empty bc250Mac, default hostname, wolEnabled disabled, standbyPortal disabled, gracefulShutdown disabled, wakeAnyController disabled, provisioned disabled), sets forceSetup to true in NVS, and initiates a reboot into setup mode
+- **THEN** the system clears all stored keys in the 'bc250' NVS namespace (including 'sessions'), restores in-memory configuration to default values (empty controllers, empty hostAddr, empty passHash, empty sessionHashes, empty wifiSsid, empty wifiPassword, empty bc250Mac, default hostname, wolEnabled disabled, standbyPortal disabled, gracefulShutdown disabled, wakeAnyController disabled, provisioned disabled), sets forceSetup to true in NVS, and initiates a reboot into setup mode

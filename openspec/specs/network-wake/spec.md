@@ -30,7 +30,7 @@ The system SHALL manage Wi-Fi station (STA) connectivity exclusively in STATE_OF
 
 #### Scenario: Wi-Fi connection lost in normal mode
 - **WHEN** an established Wi-Fi station connection drops while the system is running in STATE_OFF
-- **THEN** the system stops any active standby web server and clears its active session before periodically attempting non-blocking reconnection in the background without obstructing button sense or Bluetooth loops
+- **THEN** the system stops any active standby web server and clears the temporary in-memory session token while preserving persistent NVS session hashes before periodically attempting non-blocking reconnection in the background without obstructing button sense or Bluetooth loops
 
 #### Scenario: Wi-Fi fallback SoftAP activates while host is powered on
 - **WHEN** the host is in STATE_BOOTING or STATE_ON
@@ -38,7 +38,7 @@ The system SHALL manage Wi-Fi station (STA) connectivity exclusively in STATE_OF
 
 #### Scenario: Power state transitions to booting or on
 - **WHEN** the system transitions from STATE_OFF to STATE_BOOTING or STATE_ON
-- **THEN** the system immediately stops any active standby web server, pairing session, or OTA upload, clears the active session token, disconnects Wi-Fi, stops UDP listeners, and powers down the Wi-Fi radio without initiating reconnection or deferring MAC address swapping
+- **THEN** the system immediately stops any active standby web server, pairing session, or OTA upload, clears the temporary in-memory session token while preserving persistent NVS session hashes, disconnects Wi-Fi, stops UDP listeners, and powers down the Wi-Fi radio without initiating reconnection or deferring MAC address swapping
 
 #### Scenario: Host boot aborts or times out before reaching STATE_ON
 - **WHEN** the system transitions from STATE_BOOTING back to STATE_OFF due to watchdog timeout or cancellation

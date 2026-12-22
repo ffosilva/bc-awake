@@ -15,6 +15,7 @@ const size_t MAX_CONTROLLERS = 8;
 const size_t MAX_WAKE_HISTORY = 5;
 const size_t MAX_BLOCKLIST = 16;
 const size_t MAX_DEVICE_NAME_LEN = 32;
+const size_t MAX_PERSISTENT_SESSIONS = 5;
 
 // Recent Bluetooth wake source entry (last 5 unique MACs, newest first).
 struct WakeHistoryEntry {
@@ -57,6 +58,8 @@ struct BlockedDevice {
 //                 (newest first; NVS key: "wakeHist").
 //   blocklist   - Bluetooth MACs blocked from waking the board (up to 16;
 //                 NVS key: "blocklist").
+//   sessionHashes - SHA-256 hex digests of remembered portal cookies (up to 5;
+//                   NVS key: "sessions").
 struct Config {
   std::vector<BoundController> controllers;
   String wakeAddr;
@@ -74,6 +77,7 @@ struct Config {
   bool wakeAnyController;
   std::vector<WakeHistoryEntry> wakeHistory;
   std::vector<BlockedDevice> blocklist;
+  std::vector<String> sessionHashes;
 };
 
 extern Config config;
@@ -100,6 +104,14 @@ bool removeBlockedDevice(const String &mac);
 void setWakeAddr(const String &addr, const String &name = "");
 void setHostAddr(const String &addr);
 void setPassHash(const String &hash);
+bool hasPersistentSession(const String &hash);
+bool addPersistentSession(const String &newHash,
+                          const String &replaceHash = "");
+bool removePersistentSession(const String &hash, bool *removed = nullptr);
+bool clearPersistentSessions(const String &keepHash = "",
+                             size_t *removedCount = nullptr);
+bool updatePassHashAndSession(const String &passHash,
+                              const String &keepOnlyNewSessionHash = "");
 void setForceSetup(bool force);
 void setProvisioned(bool provisioned);
 void setWolEnabled(bool enable);

@@ -4,7 +4,7 @@
 #include <mutex>
 
 Config config{{},    "", "", "", false,
-              false, false, "", "", "", "bc-awake", false, false, false, {}, {}};
+              false, false, "", "", "", "bc-awake", false, false, false, {}, {}, {}};
 
 static Preferences prefs;
 static const char *NS = "bc250";
@@ -117,6 +117,52 @@ static String serializeBlocklistJson() {
   return out;
 }
 
+static bool isValidSha256Hex(const String &h) {
+  if (h.length() != 64) return false;
+  for (unsigned int i = 0; i < 64; i++) {
+    char c = h[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool constantTimeEquals64(const String &a, const String &b) {
+  if (a.length() != 64 || b.length() != 64) return false;
+  uint8_t diff = 0;
+  for (unsigned int i = 0; i < 64; i++) {
+    diff |= (uint8_t)a[i] ^ (uint8_t)b[i];
+  }
+  return diff == 0;
+}
+
+static String serializeSessionsJson() {
+  JsonDocument doc;
+  JsonArray arr = doc.to<JsonArray>();
+  for (const auto &h : config.sessionHashes) {
+    arr.add(h);
+  }
+  String out;
+  serializeJson(doc, out);
+  return out;
+}
+
+static bool writeSessionsInOpenPrefs() {
+  if (config.sessionHashes.empty()) {
+    return !prefs.isKey("sessions") || prefs.remove("sessions");
+  }
+  String out = serializeSessionsJson();
+  return prefs.putString("sessions", out) == out.length();
+}
+
+static bool saveSessionsNvs() {
+  if (!prefs.begin(NS, false)) return false;
+  bool ok = writeSessionsInOpenPrefs();
+  prefs.end();
+  return ok;
+}
+
 static bool writeWakeAddrInOpenPrefs() {
   if (!config.controllers.empty()) {
     const String &primary = config.controllers[0].mac;
@@ -217,6 +263,7 @@ void loadConfig() {
   String legacyWakeAddr = prefs.getString("wakeAddr", "");
   String wakeHistJson = prefs.getString("wakeHist", "");
   String blocklistJson = prefs.getString("blocklist", "");
+  String sessionsJson = prefs.getString("sessions", "");
   prefs.end();
 
   config.wakeHistory.clear();
@@ -259,6 +306,34 @@ void loadConfig() {
           if (config.blocklist.size() >= MAX_BLOCKLIST)
             break;
         }
+      }
+    }
+  }
+
+  config.sessionHashes.clear();
+  if (!sessionsJson.isEmpty()) {
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, sessionsJson);
+    if (!err && doc.is<JsonArray>()) {
+      for (JsonVariant v : doc.as<JsonArray>()) {
+        if (!v.is<const char *>()) continue;
+        String h = v.as<String>();
+        h.trim();
+        h.toLowerCase();
+        if (!isValidSha256Hex(h)) continue;
+        bool dup = false;
+        for (const auto &existing : config.sessionHashes) {
+          if (constantTimeEquals64(existing, h)) {
+            dup = true;
+            break;
+          }
+        }
+        if (!dup) {
+          config.sessionHashes.push_back(h);
+        }
+      }
+      while (config.sessionHashes.size() > MAX_PERSISTENT_SESSIONS) {
+        config.sessionHashes.erase(config.sessionHashes.begin());
       }
     }
   }
@@ -584,6 +659,170 @@ void setPassHash(const String &hash) {
   putString("passHash", hash);
 }
 
+bool hasPersistentSession(const String &hash) {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
+  String norm = hash;
+  norm.trim();
+  norm.toLowerCase();
+  if (!isValidSha256Hex(norm))
+    return false;
+  bool matched = false;
+  for (const auto &h : config.sessionHashes) {
+    if (constantTimeEquals64(h, norm)) {
+      matched = true;
+    }
+  }
+  return matched;
+}
+
+bool addPersistentSession(const String &newHash, const String &replaceHash) {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
+  String normNew = newHash;
+  normNew.trim();
+  normNew.toLowerCase();
+  if (!isValidSha256Hex(normNew))
+    return false;
+
+  String normReplace = replaceHash;
+  normReplace.trim();
+  normReplace.toLowerCase();
+  bool hasReplace = isValidSha256Hex(normReplace);
+
+  auto orig = config.sessionHashes;
+  for (auto it = config.sessionHashes.begin();
+       it != config.sessionHashes.end();) {
+    if ((hasReplace && constantTimeEquals64(*it, normReplace)) ||
+        constantTimeEquals64(*it, normNew)) {
+      it = config.sessionHashes.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  while (config.sessionHashes.size() >= MAX_PERSISTENT_SESSIONS) {
+    config.sessionHashes.erase(config.sessionHashes.begin());
+  }
+  config.sessionHashes.push_back(normNew);
+
+  if (!saveSessionsNvs()) {
+    config.sessionHashes = orig;
+    Serial.println("[CFG ] persist failed in addPersistentSession");
+    return false;
+  }
+  return true;
+}
+
+bool removePersistentSession(const String &hash, bool *removed) {
+  if (removed)
+    *removed = false;
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
+  String norm = hash;
+  norm.trim();
+  norm.toLowerCase();
+  if (!isValidSha256Hex(norm))
+    return true;
+
+  auto orig = config.sessionHashes;
+  bool found = false;
+  for (auto it = config.sessionHashes.begin();
+       it != config.sessionHashes.end();) {
+    if (constantTimeEquals64(*it, norm)) {
+      it = config.sessionHashes.erase(it);
+      found = true;
+    } else {
+      ++it;
+    }
+  }
+  if (!found) {
+    return true;
+  }
+  if (!saveSessionsNvs()) {
+    config.sessionHashes = orig;
+    Serial.println("[CFG ] persist failed in removePersistentSession");
+    return false;
+  }
+  if (removed)
+    *removed = true;
+  return true;
+}
+
+bool clearPersistentSessions(const String &keepHash, size_t *removedCount) {
+  if (removedCount)
+    *removedCount = 0;
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
+  String normKeep = keepHash;
+  normKeep.trim();
+  normKeep.toLowerCase();
+  bool hasKeep = isValidSha256Hex(normKeep);
+
+  auto orig = config.sessionHashes;
+  std::vector<String> kept;
+  size_t removed = 0;
+  for (const auto &h : config.sessionHashes) {
+    if (hasKeep && constantTimeEquals64(h, normKeep) && kept.empty()) {
+      kept.push_back(h);
+    } else {
+      removed++;
+    }
+  }
+  if (removed == 0) {
+    return true;
+  }
+  config.sessionHashes = kept;
+  if (!saveSessionsNvs()) {
+    config.sessionHashes = orig;
+    Serial.println("[CFG ] persist failed in clearPersistentSessions");
+    return false;
+  }
+  if (removedCount)
+    *removedCount = removed;
+  return true;
+}
+
+bool updatePassHashAndSession(const String &passHash,
+                              const String &keepOnlyNewSessionHash) {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
+  String normNew = keepOnlyNewSessionHash;
+  normNew.trim();
+  normNew.toLowerCase();
+  if (!normNew.isEmpty() && !isValidSha256Hex(normNew)) {
+    return false;
+  }
+
+  String origPass = config.passHash;
+  auto origSessions = config.sessionHashes;
+
+  config.passHash = passHash;
+  config.sessionHashes.clear();
+  if (!normNew.isEmpty()) {
+    config.sessionHashes.push_back(normNew);
+  }
+
+  if (!prefs.begin(NS, false)) {
+    config.passHash = origPass;
+    config.sessionHashes = origSessions;
+    Serial.println("[CFG ] persist begin failed in updatePassHashAndSession");
+    return false;
+  }
+  bool sessionsOk = writeSessionsInOpenPrefs();
+  bool passOk = false;
+  if (sessionsOk) {
+    passOk = (prefs.putString("passHash", passHash) == passHash.length());
+  }
+  if (sessionsOk && !passOk) {
+    config.sessionHashes = origSessions;
+    writeSessionsInOpenPrefs();
+  }
+  prefs.end();
+
+  if (!sessionsOk || !passOk) {
+    config.passHash = origPass;
+    config.sessionHashes = origSessions;
+    Serial.println("[CFG ] persist failed in updatePassHashAndSession");
+    return false;
+  }
+  return true;
+}
+
 void setForceSetup(bool force) {
   std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
   config.forceSetup = force;
@@ -708,5 +947,5 @@ void resetConfig() {
   prefs.putBool("forceSetup", true);
   prefs.end();
 
-  config = {{}, "", "", "", true, false, false, "", "", "", "bc-awake", false, false, false, {}, {}};
+  config = {{}, "", "", "", true, false, false, "", "", "", "bc-awake", false, false, false, {}, {}, {}};
 }

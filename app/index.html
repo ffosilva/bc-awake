@@ -518,6 +518,12 @@
         <label for="pw2">Confirm password</label>
         <input id="pw2" name="new-password" type="password" autocomplete="new-password" />
       </div>
+      <label
+        style="display:flex;align-items:center;gap:10px;cursor:pointer;font-size:13px;color:var(--fg);margin:14px 0 2px">
+        <input type="checkbox" id="remember-me"
+          style="width:18px;height:18px;margin:0;cursor:pointer;accent-color:var(--accent)" />
+        <span>Keep me logged in for 30 days</span>
+      </label>
       <button type="submit" id="pass-btn">Continue</button>
       <div class="msg" id="pass-msg"></div>
     </form>
@@ -786,6 +792,19 @@
         <div class="msg" id="change-pw-msg"></div>
       </div>
 
+      <!-- Session Card -->
+      <div class="card" id="card-session">
+        <div style="font-size:15px;font-weight:bold">Session</div>
+        <div class="sub" id="session-status-text" style="margin:6px 0 12px">
+          Active session.
+        </div>
+        <div class="row">
+          <button id="btn-logout" class="secondary" style="margin:0;padding:10px">Log out</button>
+          <button id="btn-logout-all" class="btn-danger" style="margin:0;padding:10px">Log out all other devices</button>
+        </div>
+        <div class="msg" id="session-msg"></div>
+      </div>
+
       <!-- Reset Configuration Card -->
       <div class="card" id="card-reset">
         <div style="font-size:15px;font-weight:bold">Reset configuration</div>
@@ -881,6 +900,9 @@
 
   <script>
     let token = null;
+    let isAuthenticated = false;
+    let isRemembered = false;
+    let otherSessionsCount = 0;
     let selected = null;
     let selectedName = "";
     let pollTimer = null;
@@ -1116,7 +1138,8 @@
       if (body) headers["Content-Type"] = "application/json";
       if (token) headers["X-Auth-Token"] = token;
       const res = await fetch(path, {
-        method, headers, body: body ? JSON.stringify(body) : undefined,
+        method, headers, credentials: "same-origin",
+        body: body ? JSON.stringify(body) : undefined,
       });
       let data = {};
       try { data = await res.json(); } catch (e) { /* empty */ }
@@ -1124,9 +1147,32 @@
       return data;
     }
 
+    function updateSessionCard(st) {
+      if (st && st.remembered !== undefined) isRemembered = !!st.remembered;
+      if (st && st.otherSessions !== undefined) otherSessionsCount = Number(st.otherSessions) || 0;
+      const el = $("session-status-text");
+      if (!el) return;
+      const otherText = otherSessionsCount === 0
+        ? "No other active devices."
+        : (otherSessionsCount === 1 ? "1 other active device." : otherSessionsCount + " other active devices.");
+      el.textContent = (isRemembered
+        ? "This browser is remembered for 30 days. "
+        : "This browser has a temporary session (clears when you close or power on). ") + otherText;
+    }
+
     // --- Password screen ---
     let creating = true;
-    function initPassScreen(passwordSet) {
+    function initPassScreen(passwordSet, noticeText = "", noticeIsOk = false) {
+      isAuthenticated = false;
+      isRemembered = false;
+      otherSessionsCount = 0;
+      token = null;
+      editingMac = null;
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      if (listenTimer) { clearInterval(listenTimer); listenTimer = null; }
+      if (listenCountdownTimer) { clearInterval(listenCountdownTimer); listenCountdownTimer = null; }
+      if ($("listener-modal")) $("listener-modal").classList.add("hidden");
+
       creating = !passwordSet;
       $("pass-title").textContent = creating ? "Create a portal password" : "Enter portal password";
       $("confirm-wrap").classList.toggle("hidden", !creating);
@@ -1136,8 +1182,18 @@
       const pw2 = $("pw2");
       pw.value = "";
       pw2.value = "";
-      $("pass-msg").className = "msg";
-      $("pass-msg").textContent = "";
+      if ($("new-pw")) $("new-pw").value = "";
+      if ($("new-pw2")) $("new-pw2").value = "";
+      if ($("remember-me")) $("remember-me").checked = false;
+      if ($("session-msg")) { $("session-msg").className = "msg"; $("session-msg").textContent = ""; }
+      if ($("change-pw-msg")) { $("change-pw-msg").className = "msg"; $("change-pw-msg").textContent = ""; }
+      if ($("reset-confirm-wrap")) $("reset-confirm-wrap").classList.add("hidden");
+      if ($("btn-reset-init")) $("btn-reset-init").classList.remove("hidden");
+      if ($("btn-reset-confirm")) $("btn-reset-confirm").disabled = false;
+      if ($("btn-reset-cancel")) $("btn-reset-cancel").disabled = false;
+      if ($("reset-msg")) { $("reset-msg").className = "msg"; $("reset-msg").textContent = ""; }
+      $("pass-msg").className = noticeText ? (noticeIsOk ? "msg ok" : "msg err") : "msg";
+      $("pass-msg").textContent = noticeText || "";
       if (creating) {
         pw.name = "new-password";
         pw.autocomplete = "new-password";
@@ -1160,6 +1216,7 @@
     $("screen-pass").onsubmit = async (e) => {
       e.preventDefault();
       const pw = $("pw").value;
+      const remember = $("remember-me") ? $("remember-me").checked : false;
       const msg = $("pass-msg");
       msg.className = "msg";
       if (creating) {
@@ -1169,8 +1226,10 @@
       try {
         $("pass-btn").disabled = true;
         const path = creating ? "/api/password" : "/api/login";
-        const data = await api(path, "POST", { password: pw });
-        token = data.token;
+        const data = await api(path, "POST", { password: pw, remember });
+        token = data.remembered ? null : (data.token || null);
+        isRemembered = !!data.remembered;
+        isAuthenticated = true;
         await enterPortal();
       } catch (e) {
         msg.className = "msg err"; msg.textContent = e.message;
@@ -1179,21 +1238,24 @@
       }
     };
 
-    async function enterPortal() {
+    async function enterPortal(initialSt = null) {
       $("screen-pass").classList.add("hidden");
       $("tabs-nav").classList.remove("hidden");
       showTab("bt");
-      await loadPortalData();
+      await loadPortalData(initialSt);
     }
 
-    async function loadPortalData() {
+    async function loadPortalData(initialSt = null) {
       try {
-        const st = await api("/api/status");
-        if (st.boardState) updateBoardState(st.boardState);
-        if (st.hostAddr) {
-          currentHostAddr = st.hostAddr;
-          $("host").value = st.hostAddr;
+        const st = initialSt || await api("/api/status");
+        if (st.authenticated === false) {
+          initPassScreen(st.passwordSet, "Session cookie was not accepted by the browser.");
+          return;
         }
+        if (st.boardState) updateBoardState(st.boardState);
+        currentHostAddr = st.hostAddr || "";
+        $("host").value = currentHostAddr;
+        $("btn-save-host").disabled = !MAC_RE.test(currentHostAddr.trim().toLowerCase());
         isSetupMode = !!st.setupMode;
         $("subtitle").textContent = st.wakeAddr ? ("Configured: " + st.wakeAddr) : (isSetupMode ? "Setup portal" : "Standby portal");
         $("card-exit-setup").classList.toggle("hidden", !isSetupMode);
@@ -1229,7 +1291,8 @@
         renderWakeHistory();
         renderBlocklist();
         renderWarnings(st);
-        await loadNetworkSettings();
+        updateSessionCard(st);
+        await loadNetworkSettings(st);
       } catch (e) { /* ignore */ }
     }
 
@@ -1298,6 +1361,10 @@
     async function refreshControllers() {
       try {
         const st = await api("/api/status");
+        if (st.authenticated === false) {
+          initPassScreen(st.passwordSet);
+          return;
+        }
         if (st.boardState) updateBoardState(st.boardState);
         if (st.hostAddr) {
           currentHostAddr = st.hostAddr;
@@ -1318,6 +1385,7 @@
         renderWakeHistory();
         renderBlocklist();
         renderWarnings(st);
+        updateSessionCard(st);
       } catch (e) { /* ignore */ }
     }
 
@@ -1785,9 +1853,9 @@
     let stHasSavedPass = false;
     let savedNet = { wolEnabled: false, standbyPortal: false, wifiSsid: "", bc250Mac: "", hostname: "bc-awake" };
 
-    async function loadNetworkSettings() {
+    async function loadNetworkSettings(initialSt = null) {
       try {
-        const st = await api("/api/status");
+        const st = initialSt || await api("/api/status");
         if (st.boardState) updateBoardState(st.boardState);
         if (st.wolEnabled !== undefined) {
           $("wol-enabled").checked = !!st.wolEnabled;
@@ -1954,16 +2022,58 @@
       try {
         $("btn-change-pw").disabled = true;
         const res = await api("/api/password", "POST", { password: p1 });
-        token = res.token;
+        token = res.remembered ? null : (res.token || null);
+        isRemembered = !!res.remembered;
+        otherSessionsCount = 0;
+        updateSessionCard();
         $("new-pw").value = "";
         $("new-pw2").value = "";
         msg.className = "msg ok";
-        msg.textContent = "Password updated successfully.";
+        msg.textContent = "Password updated successfully. Other devices have been signed out.";
       } catch (e) {
         msg.className = "msg err";
         msg.textContent = e.message;
       } finally {
         $("btn-change-pw").disabled = false;
+      }
+    };
+
+    // Session controls
+    $("btn-logout").onclick = async () => {
+      const msg = $("session-msg");
+      msg.className = "msg";
+      msg.textContent = "";
+      try {
+        $("btn-logout").disabled = true;
+        await api("/api/logout", "POST", {});
+        initPassScreen(true, "Logged out.", true);
+      } catch (e) {
+        msg.className = "msg err";
+        msg.textContent = e.message;
+      } finally {
+        $("btn-logout").disabled = false;
+      }
+    };
+
+    $("btn-logout-all").onclick = async () => {
+      const msg = $("session-msg");
+      msg.className = "msg";
+      msg.textContent = "";
+      try {
+        $("btn-logout-all").disabled = true;
+        const res = await api("/api/logout-all", "POST", {});
+        otherSessionsCount = 0;
+        updateSessionCard();
+        const n = Number(res.revoked) || 0;
+        msg.className = "msg ok";
+        msg.textContent = n === 0
+          ? "No other active devices."
+          : (n === 1 ? "Signed out 1 other device." : "Signed out " + n + " other devices.");
+      } catch (e) {
+        msg.className = "msg err";
+        msg.textContent = e.message;
+      } finally {
+        $("btn-logout-all").disabled = false;
       }
     };
 
@@ -1993,7 +2103,11 @@
         await api("/api/reset", "POST", {});
         if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
         if (listenTimer) { clearInterval(listenTimer); listenTimer = null; }
-        token = "";
+        if (listenCountdownTimer) { clearInterval(listenCountdownTimer); listenCountdownTimer = null; }
+        token = null;
+        isAuthenticated = false;
+        isRemembered = false;
+        otherSessionsCount = 0;
         $("reset-confirm-wrap").classList.add("hidden");
         msg.className = "msg ok";
         msg.textContent = "Configuration reset! Rebooting into setup mode… Please connect to the BC250 Wi-Fi access point.";
@@ -2119,7 +2233,15 @@
         $("subtitle").textContent = st.wakeAddr ? ("Configured: " + st.wakeAddr) : (isSetupMode ? "Setup portal" : "Standby portal");
         if (st.needsHost !== undefined) needsHost = !!st.needsHost;
         if (st.mode) mode = st.mode;
-        initPassScreen(st.passwordSet);
+        if (st.authenticated) {
+          token = null;
+          isAuthenticated = true;
+          isRemembered = !!st.remembered;
+          otherSessionsCount = Number(st.otherSessions) || 0;
+          await enterPortal(st);
+        } else {
+          initPassScreen(st.passwordSet);
+        }
       } catch (e) {
         $("subtitle").textContent = "Cannot reach device: " + e.message;
       }
@@ -2127,20 +2249,16 @@
 
     // Background power state poll
     setInterval(async () => {
-      if (token) {
+      if (isAuthenticated) {
         try {
           const st = await api("/api/status");
           if (st.authenticated === false) {
-            token = null;
-            if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-            if (listenTimer) { clearInterval(listenTimer); listenTimer = null; }
-            if (listenCountdownTimer) { clearInterval(listenCountdownTimer); listenCountdownTimer = null; }
-            $("listener-modal").classList.add("hidden");
             initPassScreen(st.passwordSet);
             return;
           }
           gracefulSaved = !!st.gracefulShutdown;
           wakeAnySaved = !!st.wakeAnyController;
+          updateSessionCard(st);
           if (st.boardState) updateBoardState(st.boardState);
         } catch (e) { /* ignore */ }
       }

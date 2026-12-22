@@ -24,6 +24,8 @@
 
 static const size_t MIN_PASSWORD_LEN = 6;
 static const unsigned long OTA_STALL_TIMEOUT_MS = 30000;
+static const char *SESSION_COOKIE_NAME = "bc_awake_sess";
+static const uint32_t SESSION_COOKIE_MAX_AGE = 2592000; // 30 days
 
 static AsyncWebServer server(80);
 
@@ -56,6 +58,7 @@ enum PendingOtaWakeOp {
 static std::mutex g_otaMutex;
 static bool g_otaActive = false;
 static bool g_otaRebootPending = false;
+static bool g_otaUploadComplete = false;
 static unsigned long g_otaLastChunkAt = 0;
 static AsyncWebServerRequest *g_otaReq = nullptr;
 static uint32_t g_otaSessionId = 0;
@@ -86,14 +89,109 @@ static String makeToken() {
   return String(buf);
 }
 
+static bool constantTimeEquals(const String &a, const String &b) {
+  if (a.length() != b.length())
+    return false;
+  uint8_t diff = 0;
+  for (unsigned int i = 0; i < a.length(); i++) {
+    diff |= (uint8_t)a[i] ^ (uint8_t)b[i];
+  }
+  return diff == 0;
+}
+
+static bool isLowerHex32(const String &s) {
+  if (s.length() != 32)
+    return false;
+  for (unsigned int i = 0; i < 32; i++) {
+    char c = s[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static void addSessionCookie(AsyncWebServerResponse *resp, const String &tok) {
+  String v = String(SESSION_COOKIE_NAME) + "=" + tok +
+             "; Path=/; Max-Age=" + String(SESSION_COOKIE_MAX_AGE) +
+             "; HttpOnly; SameSite=Lax";
+  resp->addHeader("Set-Cookie", v, false);
+}
+
+static void clearSessionCookie(AsyncWebServerResponse *resp) {
+  String v = String(SESSION_COOKIE_NAME) +
+             "=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax";
+  resp->addHeader("Set-Cookie", v, false);
+}
+
+struct AuthInfo {
+  enum Kind { AUTH_NONE, AUTH_HEADER, AUTH_COOKIE };
+  Kind kind = AUTH_NONE;
+  String cookieSessionHash;
+  bool hasInvalidCookie = false;
+};
+
+static AuthInfo resolveAuth(AsyncWebServerRequest *req) {
+  AuthInfo info;
+  bool headerMatched = false;
+  if (req->hasHeader("X-Auth-Token")) {
+    String supplied = req->header("X-Auth-Token");
+    std::lock_guard<std::mutex> lock(g_portalMutex);
+    if (!g_token.isEmpty() && constantTimeEquals(supplied, g_token)) {
+      headerMatched = true;
+    }
+  }
+
+  bool sawCookie = false;
+  String matchedHash;
+  for (const auto &h : req->getHeaders()) {
+    if (!h.name().equalsIgnoreCase("Cookie"))
+      continue;
+    const String &raw = h.value();
+    int start = 0;
+    while (start <= (int)raw.length()) {
+      int semi = raw.indexOf(';', start);
+      if (semi < 0)
+        semi = raw.length();
+      String pair = raw.substring(start, semi);
+      int eq = pair.indexOf('=');
+      if (eq > 0) {
+        String k = pair.substring(0, eq);
+        k.trim();
+        if (k == SESSION_COOKIE_NAME) {
+          sawCookie = true;
+          String v = pair.substring(eq + 1);
+          v.trim();
+          if (v.length() >= 2 && v[0] == '"' && v[v.length() - 1] == '"') {
+            v = v.substring(1, v.length() - 1);
+            v.trim();
+          }
+          if (matchedHash.isEmpty() && isLowerHex32(v)) {
+            String hsh = sha256hex(v);
+            if (hasPersistentSession(hsh)) {
+              matchedHash = hsh;
+            }
+          }
+        }
+      }
+      if (semi >= (int)raw.length())
+        break;
+      start = semi + 1;
+    }
+  }
+
+  info.cookieSessionHash = matchedHash;
+  if (headerMatched) {
+    info.kind = AuthInfo::AUTH_HEADER;
+  } else if (!matchedHash.isEmpty()) {
+    info.kind = AuthInfo::AUTH_COOKIE;
+  }
+  info.hasInvalidCookie = sawCookie && matchedHash.isEmpty();
+  return info;
+}
+
 static bool authed(AsyncWebServerRequest *req) {
-  if (!req->hasHeader("X-Auth-Token"))
-    return false;
-  String supplied = req->header("X-Auth-Token");
-  std::lock_guard<std::mutex> lock(g_portalMutex);
-  if (g_token.isEmpty())
-    return false;
-  return supplied == g_token;
+  return resolveAuth(req).kind != AuthInfo::AUTH_NONE;
 }
 
 static bool isBoardPowered() {
@@ -107,7 +205,10 @@ static void sendJsonError(AsyncWebServerRequest *req, int code,
   doc["error"] = msg;
   String out;
   serializeJson(doc, out);
-  req->send(code, "application/json", out);
+  AsyncWebServerResponse *resp =
+      req->beginResponse(code, "application/json", out);
+  resp->addHeader("Cache-Control", "no-store");
+  req->send(resp);
 }
 
 static void serveIndex(AsyncWebServerRequest *req) {
@@ -120,7 +221,8 @@ static void serveIndex(AsyncWebServerRequest *req) {
 // --- Endpoint handlers ---
 
 static void handleStatus(AsyncWebServerRequest *req) {
-  bool isAuthed = authed(req);
+  AuthInfo auth = resolveAuth(req);
+  bool isAuthed = (auth.kind != AuthInfo::AUTH_NONE);
   Config cfg = getConfigSnapshot();
   JsonDocument doc;
   doc["version"] = FW_VERSION;
@@ -134,6 +236,21 @@ static void handleStatus(AsyncWebServerRequest *req) {
   doc["authenticated"] = isAuthed;
 
   if (isAuthed) {
+    bool hasTempToken = false;
+    {
+      std::lock_guard<std::mutex> lock(g_portalMutex);
+      hasTempToken = !g_token.isEmpty();
+    }
+    bool isRemembered = (auth.kind == AuthInfo::AUTH_COOKIE);
+    size_t totalPersistent = cfg.sessionHashes.size();
+    size_t otherSessions =
+        isRemembered
+            ? ((totalPersistent > 0 ? totalPersistent - 1 : 0) +
+               (hasTempToken ? 1 : 0))
+            : totalPersistent;
+    doc["remembered"] = isRemembered;
+    doc["otherSessions"] = otherSessions;
+
     doc["wakeAddr"] = cfg.wakeAddr;
     doc["hostAddr"] = cfg.hostAddr;
     doc["wolEnabled"] = cfg.wolEnabled;
@@ -181,36 +298,83 @@ static void handleStatus(AsyncWebServerRequest *req) {
 
   String out;
   serializeJson(doc, out);
-  req->send(200, "application/json", out);
+  AsyncWebServerResponse *resp =
+      req->beginResponse(200, "application/json", out);
+  resp->addHeader("Cache-Control", "no-store");
+  if (auth.hasInvalidCookie) {
+    clearSessionCookie(resp);
+  }
+  req->send(resp);
 }
 
 static void handlePassword(AsyncWebServerRequest *req, JsonVariant &json) {
+  // Setting the first password is open; changing an existing one needs a
+  // session.
+  Config cfg = getConfigSnapshot();
+  bool isFirstTime = cfg.passHash.isEmpty();
+  AuthInfo auth = resolveAuth(req);
+  if (!isFirstTime && auth.kind == AuthInfo::AUTH_NONE) {
+    sendJsonError(req, 401, "unauthorized");
+    return;
+  }
   JsonObject o = json.as<JsonObject>();
   String pw = o["password"] | "";
   if (pw.length() < MIN_PASSWORD_LEN) {
     sendJsonError(req, 400, "password too short");
     return;
   }
-  // Setting the first password is open; changing an existing one needs a
-  // session.
-  Config cfg = getConfigSnapshot();
-  if (cfg.passHash.length() > 0 && !authed(req)) {
-    sendJsonError(req, 401, "unauthorized");
+  if (!o["remember"].isUnbound() && !o["remember"].is<bool>()) {
+    sendJsonError(req, 400, "remember must be a boolean");
     return;
   }
-  setPassHash(sha256hex(pw));
-  String newTok = makeToken();
-  {
-    std::lock_guard<std::mutex> lock(g_portalMutex);
-    g_token = newTok;
-  }
-  Serial.println("[PORTAL] password set");
 
-  JsonDocument doc;
-  doc["token"] = newTok;
-  String out;
-  serializeJson(doc, out);
-  req->send(200, "application/json", out);
+  bool wantRemember = isFirstTime ? (o["remember"] | false)
+                                  : (auth.kind == AuthInfo::AUTH_COOKIE);
+  String newPassHash = sha256hex(pw);
+  String newTok = makeToken();
+
+  if (wantRemember) {
+    String newSessHash = sha256hex(newTok);
+    if (!updatePassHashAndSession(newPassHash, newSessHash)) {
+      sendJsonError(req, 500, "failed to persist password");
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(g_portalMutex);
+      g_token = "";
+    }
+    Serial.println("[PORTAL] password set (remembered session)");
+    JsonDocument doc;
+    doc["ok"] = true;
+    doc["remembered"] = true;
+    String out;
+    serializeJson(doc, out);
+    AsyncWebServerResponse *resp =
+        req->beginResponse(200, "application/json", out);
+    resp->addHeader("Cache-Control", "no-store");
+    addSessionCookie(resp, newTok);
+    req->send(resp);
+  } else {
+    if (!updatePassHashAndSession(newPassHash, "")) {
+      sendJsonError(req, 500, "failed to persist password");
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(g_portalMutex);
+      g_token = newTok;
+    }
+    Serial.println("[PORTAL] password set");
+    JsonDocument doc;
+    doc["token"] = newTok;
+    doc["remembered"] = false;
+    String out;
+    serializeJson(doc, out);
+    AsyncWebServerResponse *resp =
+        req->beginResponse(200, "application/json", out);
+    resp->addHeader("Cache-Control", "no-store");
+    clearSessionCookie(resp);
+    req->send(resp);
+  }
 }
 
 static void handleLogin(AsyncWebServerRequest *req, JsonVariant &json) {
@@ -220,21 +384,120 @@ static void handleLogin(AsyncWebServerRequest *req, JsonVariant &json) {
     return;
   }
   JsonObject o = json.as<JsonObject>();
+  if (!o["remember"].isUnbound() && !o["remember"].is<bool>()) {
+    sendJsonError(req, 400, "remember must be a boolean");
+    return;
+  }
   String pw = o["password"] | "";
-  if (sha256hex(pw) != cfg.passHash) {
+  if (!constantTimeEquals(sha256hex(pw), cfg.passHash)) {
     sendJsonError(req, 401, "wrong password");
     return;
   }
+
+  bool remember = o["remember"] | false;
+  AuthInfo prevAuth = resolveAuth(req);
   String newTok = makeToken();
-  {
+
+  if (remember) {
+    String newSessHash = sha256hex(newTok);
+    if (!addPersistentSession(newSessHash, prevAuth.cookieSessionHash)) {
+      sendJsonError(req, 500, "failed to persist session");
+      return;
+    }
+    JsonDocument doc;
+    doc["ok"] = true;
+    doc["remembered"] = true;
+    String out;
+    serializeJson(doc, out);
+    AsyncWebServerResponse *resp =
+        req->beginResponse(200, "application/json", out);
+    resp->addHeader("Cache-Control", "no-store");
+    addSessionCookie(resp, newTok);
+    req->send(resp);
+  } else {
+    if (!prevAuth.cookieSessionHash.isEmpty() &&
+        !removePersistentSession(prevAuth.cookieSessionHash)) {
+      sendJsonError(req, 500, "failed to clear previous session");
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(g_portalMutex);
+      g_token = newTok;
+    }
+    JsonDocument doc;
+    doc["token"] = newTok;
+    doc["remembered"] = false;
+    String out;
+    serializeJson(doc, out);
+    AsyncWebServerResponse *resp =
+        req->beginResponse(200, "application/json", out);
+    resp->addHeader("Cache-Control", "no-store");
+    clearSessionCookie(resp);
+    req->send(resp);
+  }
+}
+
+static void handleLogout(AsyncWebServerRequest *req) {
+  AuthInfo auth = resolveAuth(req);
+  if (auth.kind == AuthInfo::AUTH_COOKIE) {
+    if (!removePersistentSession(auth.cookieSessionHash)) {
+      sendJsonError(req, 500, "failed to persist logout");
+      return;
+    }
+  } else if (auth.kind == AuthInfo::AUTH_HEADER) {
+    if (!auth.cookieSessionHash.isEmpty() &&
+        !removePersistentSession(auth.cookieSessionHash)) {
+      sendJsonError(req, 500, "failed to persist logout");
+      return;
+    }
     std::lock_guard<std::mutex> lock(g_portalMutex);
-    g_token = newTok;
+    g_token = "";
+  }
+  AsyncWebServerResponse *resp =
+      req->beginResponse(200, "application/json", "{\"ok\":true}");
+  resp->addHeader("Cache-Control", "no-store");
+  clearSessionCookie(resp);
+  req->send(resp);
+  Serial.println("[PORTAL] logged out");
+}
+
+static void handleLogoutAll(AsyncWebServerRequest *req) {
+  AuthInfo auth = resolveAuth(req);
+  if (auth.kind == AuthInfo::AUTH_NONE) {
+    sendJsonError(req, 401, "unauthorized");
+    return;
+  }
+  size_t revoked = 0;
+  if (auth.kind == AuthInfo::AUTH_COOKIE) {
+    if (!clearPersistentSessions(auth.cookieSessionHash, &revoked)) {
+      sendJsonError(req, 500, "failed to revoke sessions");
+      return;
+    }
+    std::lock_guard<std::mutex> lock(g_portalMutex);
+    if (!g_token.isEmpty()) {
+      g_token = "";
+      revoked++;
+    }
+  } else {
+    if (!clearPersistentSessions("", &revoked)) {
+      sendJsonError(req, 500, "failed to revoke sessions");
+      return;
+    }
   }
   JsonDocument doc;
-  doc["token"] = newTok;
+  doc["ok"] = true;
+  doc["revoked"] = revoked;
   String out;
   serializeJson(doc, out);
-  req->send(200, "application/json", out);
+  AsyncWebServerResponse *resp =
+      req->beginResponse(200, "application/json", out);
+  resp->addHeader("Cache-Control", "no-store");
+  if (auth.kind == AuthInfo::AUTH_HEADER &&
+      (!auth.cookieSessionHash.isEmpty() || auth.hasInvalidCookie)) {
+    clearSessionCookie(resp);
+  }
+  req->send(resp);
+  Serial.printf("[PORTAL] revoked %u other session(s)\n", (unsigned)revoked);
 }
 
 static void handleDevices(AsyncWebServerRequest *req) {
@@ -796,7 +1059,11 @@ static void handleReset(AsyncWebServerRequest *req) {
     g_restartAt = millis() + 800;
   }
   resetConfig();
-  req->send(200, "application/json", "{\"ok\":true}");
+  AsyncWebServerResponse *resp =
+      req->beginResponse(200, "application/json", "{\"ok\":true}");
+  resp->addHeader("Cache-Control", "no-store");
+  clearSessionCookie(resp);
+  req->send(resp);
   Serial.println(
       "[PORTAL] configuration reset to defaults, restarting into setup mode");
 }
@@ -807,6 +1074,28 @@ static void restoreWakeAfterOtaFailure() {
     wakeSetDiscovery(true);
   } else {
     wakeSetConnectable(true);
+  }
+}
+
+static void abortOtaIfOwned(AsyncWebServerRequest *req, const char *logMsg) {
+  bool aborted = false;
+  {
+    std::lock_guard<std::mutex> lock(g_otaMutex);
+    if (g_otaActive && !g_otaRebootPending && g_otaReq == req) {
+      if (Update.isRunning()) {
+        Update.abort();
+      }
+      g_otaActive = false;
+      g_otaRebootPending = false;
+      g_otaUploadComplete = false;
+      g_otaReq = nullptr;
+      g_otaSessionId = 0;
+      g_pendingOtaWakeOp = OTA_WAKE_RESTORE;
+      aborted = true;
+    }
+  }
+  if (aborted && logMsg) {
+    Serial.println(logMsg);
   }
 }
 
@@ -821,6 +1110,7 @@ bool portalIsOtaActive() {
         Update.abort();
       }
       g_otaActive = false;
+      g_otaUploadComplete = false;
       g_otaReq = nullptr;
       g_otaSessionId = 0;
       g_pendingOtaWakeOp = OTA_WAKE_NONE;
@@ -838,6 +1128,7 @@ bool portalIsOtaActive() {
 
 static void handleUpdateResponse(AsyncWebServerRequest *req) {
   if (!authed(req)) {
+    abortOtaIfOwned(req, "[OTA ] session revoked before OTA finalize; aborted");
     sendJsonError(req, 401, "unauthorized");
     return;
   }
@@ -855,21 +1146,29 @@ static void handleUpdateResponse(AsyncWebServerRequest *req) {
       }
       g_otaActive = false;
       g_otaRebootPending = false;
+      g_otaUploadComplete = false;
       g_otaReq = nullptr;
       g_otaSessionId = 0;
       g_pendingOtaWakeOp = OTA_WAKE_NONE;
-    } else if (Update.hasError() || !Update.isFinished() || !g_otaActive) {
+    } else if (!g_otaActive || g_otaReq != req || !g_otaUploadComplete ||
+               Update.hasError() || !Update.end(true) || !Update.isFinished()) {
+      if (Update.hasError()) {
+        Update.printError(Serial);
+      }
       if (Update.isRunning()) {
         Update.abort();
       }
       g_otaActive = false;
       g_otaRebootPending = false;
+      g_otaUploadComplete = false;
       g_otaReq = nullptr;
       g_otaSessionId = 0;
       g_pendingOtaWakeOp = OTA_WAKE_RESTORE;
       failed = true;
     } else {
+      Serial.println("[OTA ] Firmware update written successfully");
       g_otaRebootPending = true;
+      g_otaUploadComplete = false;
       g_otaReq = nullptr;
       g_otaSessionId = 0;
       g_pendingOtaWakeOp = OTA_WAKE_NONE;
@@ -898,8 +1197,10 @@ static void handleUpdateResponse(AsyncWebServerRequest *req) {
 static void handleUpdateUpload(AsyncWebServerRequest *req, String filename,
                                size_t index, uint8_t *data, size_t len,
                                bool final) {
-  if (!authed(req))
+  if (!authed(req)) {
+    abortOtaIfOwned(req, "[OTA ] session revoked mid-upload; aborted");
     return;
+  }
 
   if (isBoardPowered()) {
     std::lock_guard<std::mutex> lock(g_otaMutex);
@@ -909,6 +1210,7 @@ static void handleUpdateUpload(AsyncWebServerRequest *req, String filename,
       }
       g_otaActive = false;
       g_otaRebootPending = false;
+      g_otaUploadComplete = false;
       g_otaReq = nullptr;
       g_otaSessionId = 0;
       g_pendingOtaWakeOp = OTA_WAKE_NONE;
@@ -930,11 +1232,13 @@ static void handleUpdateUpload(AsyncWebServerRequest *req, String filename,
         Update.printError(Serial);
         g_otaActive = false;
         g_otaRebootPending = false;
+        g_otaUploadComplete = false;
         g_otaReq = nullptr;
         g_otaSessionId = 0;
       } else {
         g_otaActive = true;
         g_otaRebootPending = false;
+        g_otaUploadComplete = false;
         g_otaLastChunkAt = millis();
         g_otaReq = req;
         g_otaSessionId = g_nextOtaSessionId++;
@@ -954,17 +1258,7 @@ static void handleUpdateUpload(AsyncWebServerRequest *req, String filename,
         }
       }
       if (final) {
-        if (Update.end(true)) {
-          Serial.printf("[OTA ] Firmware update written successfully: %u bytes\n",
-                        (unsigned)(index + len));
-        } else {
-          Update.printError(Serial);
-          g_otaActive = false;
-          g_otaRebootPending = false;
-          g_otaReq = nullptr;
-          g_otaSessionId = 0;
-          g_pendingOtaWakeOp = OTA_WAKE_RESTORE;
-        }
+        g_otaUploadComplete = true;
       }
     }
   }
@@ -979,6 +1273,7 @@ static void handleUpdateUpload(AsyncWebServerRequest *req, String filename,
             Update.abort();
           }
           g_otaActive = false;
+          g_otaUploadComplete = false;
           g_otaReq = nullptr;
           g_otaSessionId = 0;
           g_pendingOtaWakeOp = OTA_WAKE_RESTORE;
@@ -1008,6 +1303,8 @@ static void registerRoutes() {
   server.on("/api/ble/devices", HTTP_GET, handleDevices);
   server.on("/api/finish", HTTP_POST, handleFinish);
   server.on("/api/reset", HTTP_POST, handleReset);
+  server.on("/api/logout", HTTP_POST, handleLogout);
+  server.on("/api/logout-all", HTTP_POST, handleLogoutAll);
   server.on("/api/update", HTTP_POST, handleUpdateResponse, handleUpdateUpload);
   server.on("/api/listener/start", HTTP_POST, handleListenerStart);
   server.on("/api/listener/stop", HTTP_POST, handleListenerStop);
@@ -1074,6 +1371,7 @@ void portalServerStop() {
       }
       g_otaActive = false;
       g_otaRebootPending = false;
+      g_otaUploadComplete = false;
       g_otaReq = nullptr;
       g_otaSessionId = 0;
       g_pendingOtaWakeOp = OTA_WAKE_NONE;
