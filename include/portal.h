@@ -5,12 +5,13 @@
 
 // Setup mode (SoftAP + discovery)
 void portalBegin();
-void portalLoop();
 bool isPortalSetupMode();
 
-// Normal mode persistent web server
+// Normal mode & standby web server
 void portalServerBegin();
+void portalServerStop();
 void portalCheckRestart();
+bool portalIsOtaActive();
 
 // Board state provider implemented by main.cpp
 const char *getBoardStateName();

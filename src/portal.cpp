@@ -16,11 +16,14 @@
 #include "version.h"
 #include "wake.h"
 #include <Update.h>
+#include <mutex>
+#include "network_wake.h"
 #if !defined(WAKE_BLE)
 #include "bt_classic.h"
 #endif
 
 static const size_t MIN_PASSWORD_LEN = 6;
+static const unsigned long OTA_STALL_TIMEOUT_MS = 30000;
 
 static AsyncWebServer server(80);
 
@@ -28,9 +31,36 @@ static AsyncWebServer server(80);
 // by the protected endpoints. Regenerated each set/login; "" means no session.
 static String g_token;
 
-// Deferred restart (so the HTTP response can flush before we reboot).
+// Deferred restart and live standby network reconfiguration (protected by g_portalMutex).
+enum DeferredNetAction {
+  NET_ACTION_NONE,
+  NET_ACTION_STOP_PORTAL,
+  NET_ACTION_STOP_WIFI,
+  NET_ACTION_RECONNECT_WIFI,
+};
+
+static std::mutex g_portalMutex;
 static unsigned long g_restartAt = 0;
+static DeferredNetAction g_deferredNetAction = NET_ACTION_NONE;
+static unsigned long g_deferredNetAt = 0;
+static bool g_pendingHostSync = false;
 static bool g_portalSetupMode = false;
+
+// OTA update state (protected by g_otaMutex; shared between AsyncTCP and loopTask).
+enum PendingOtaWakeOp {
+  OTA_WAKE_NONE,
+  OTA_WAKE_PAUSE,
+  OTA_WAKE_RESTORE,
+};
+
+static std::mutex g_otaMutex;
+static bool g_otaActive = false;
+static bool g_otaRebootPending = false;
+static unsigned long g_otaLastChunkAt = 0;
+static AsyncWebServerRequest *g_otaReq = nullptr;
+static uint32_t g_otaSessionId = 0;
+static uint32_t g_nextOtaSessionId = 1;
+static PendingOtaWakeOp g_pendingOtaWakeOp = OTA_WAKE_NONE;
 
 bool isPortalSetupMode() {
   return g_portalSetupMode;
@@ -57,11 +87,13 @@ static String makeToken() {
 }
 
 static bool authed(AsyncWebServerRequest *req) {
-  if (g_token.isEmpty())
-    return false;
   if (!req->hasHeader("X-Auth-Token"))
     return false;
-  return req->header("X-Auth-Token") == g_token;
+  String supplied = req->header("X-Auth-Token");
+  std::lock_guard<std::mutex> lock(g_portalMutex);
+  if (g_token.isEmpty())
+    return false;
+  return supplied == g_token;
 }
 
 static bool isBoardPowered() {
@@ -88,56 +120,63 @@ static void serveIndex(AsyncWebServerRequest *req) {
 // --- Endpoint handlers ---
 
 static void handleStatus(AsyncWebServerRequest *req) {
+  bool isAuthed = authed(req);
+  Config cfg = getConfigSnapshot();
   JsonDocument doc;
   doc["version"] = FW_VERSION;
   doc["target"] = FW_TARGET;
-  doc["passwordSet"] = config.passHash.length() > 0;
-  doc["wakeAddr"] = config.wakeAddr;
-  doc["hostAddr"] = config.hostAddr;
+  doc["passwordSet"] = cfg.passHash.length() > 0;
   doc["configured"] = isConfigured();
   doc["setupMode"] = g_portalSetupMode;
   doc["mode"] = wakeModeName();
   doc["needsHost"] = wakeNeedsHostAddr();
-  doc["wolEnabled"] = config.wolEnabled;
-  doc["wifiSsid"] = config.wifiSsid;
-  doc["hasWifiPassword"] = !config.wifiPassword.isEmpty();
-  doc["bc250Mac"] = config.bc250Mac;
-  doc["hostname"] = config.hostname.isEmpty() ? "bc-awake" : config.hostname;
   doc["boardState"] = getBoardStateName();
-  doc["gracefulShutdown"] = config.gracefulShutdown;
-  doc["wakeAnyController"] = config.wakeAnyController;
+  doc["authenticated"] = isAuthed;
 
-  JsonArray arr = doc["controllers"].to<JsonArray>();
-  for (const auto &c : config.controllers) {
-    JsonObject o = arr.add<JsonObject>();
-    o["mac"] = c.mac;
-    o["name"] = c.name;
-  }
+  if (isAuthed) {
+    doc["wakeAddr"] = cfg.wakeAddr;
+    doc["hostAddr"] = cfg.hostAddr;
+    doc["wolEnabled"] = cfg.wolEnabled;
+    doc["standbyPortal"] = cfg.standbyPortal;
+    doc["wifiSsid"] = cfg.wifiSsid;
+    doc["hasWifiPassword"] = !cfg.wifiPassword.isEmpty();
+    doc["bc250Mac"] = cfg.bc250Mac;
+    doc["hostname"] = cfg.hostname.isEmpty() ? "bc-awake" : cfg.hostname;
+    doc["gracefulShutdown"] = cfg.gracefulShutdown;
+    doc["wakeAnyController"] = cfg.wakeAnyController;
 
-  JsonArray hist = doc["wakeHistory"].to<JsonArray>();
-  for (const auto &e : config.wakeHistory) {
-    JsonObject o = hist.add<JsonObject>();
-    o["mac"] = e.mac;
-    String displayName = e.name;
-    for (const auto &c : config.controllers) {
-      if (c.mac.equalsIgnoreCase(e.mac) && !isGenericControllerName(c.name)) {
-        displayName = c.name;
-        break;
-      }
+    JsonArray arr = doc["controllers"].to<JsonArray>();
+    for (const auto &c : cfg.controllers) {
+      JsonObject o = arr.add<JsonObject>();
+      o["mac"] = c.mac;
+      o["name"] = c.name;
     }
-    o["name"] = displayName;
-    o["transport"] = e.transport;
-    o["cod"] = e.cod;
-    o["blocked"] = isMacBlocked(e.mac);
-  }
 
-  JsonArray blk = doc["blocklist"].to<JsonArray>();
-  for (const auto &b : config.blocklist) {
-    JsonObject o = blk.add<JsonObject>();
-    o["mac"] = b.mac;
-    o["name"] = b.name;
-    o["transport"] = b.transport;
-    o["cod"] = b.cod;
+    JsonArray hist = doc["wakeHistory"].to<JsonArray>();
+    for (const auto &e : cfg.wakeHistory) {
+      JsonObject o = hist.add<JsonObject>();
+      o["mac"] = e.mac;
+      String displayName = e.name;
+      for (const auto &c : cfg.controllers) {
+        if (c.mac.equalsIgnoreCase(e.mac) && !isGenericControllerName(c.name)) {
+          displayName = c.name;
+          break;
+        }
+      }
+      o["name"] = displayName;
+      o["transport"] = e.transport;
+      o["cod"] = e.cod;
+      o["blocked"] = isMacBlocked(e.mac);
+    }
+
+    JsonArray blk = doc["blocklist"].to<JsonArray>();
+    for (const auto &b : cfg.blocklist) {
+      JsonObject o = blk.add<JsonObject>();
+      o["mac"] = b.mac;
+      o["name"] = b.name;
+      o["transport"] = b.transport;
+      o["cod"] = b.cod;
+    }
   }
 
   String out;
@@ -154,35 +193,45 @@ static void handlePassword(AsyncWebServerRequest *req, JsonVariant &json) {
   }
   // Setting the first password is open; changing an existing one needs a
   // session.
-  if (config.passHash.length() > 0 && !authed(req)) {
+  Config cfg = getConfigSnapshot();
+  if (cfg.passHash.length() > 0 && !authed(req)) {
     sendJsonError(req, 401, "unauthorized");
     return;
   }
   setPassHash(sha256hex(pw));
-  g_token = makeToken();
+  String newTok = makeToken();
+  {
+    std::lock_guard<std::mutex> lock(g_portalMutex);
+    g_token = newTok;
+  }
   Serial.println("[PORTAL] password set");
 
   JsonDocument doc;
-  doc["token"] = g_token;
+  doc["token"] = newTok;
   String out;
   serializeJson(doc, out);
   req->send(200, "application/json", out);
 }
 
 static void handleLogin(AsyncWebServerRequest *req, JsonVariant &json) {
-  if (config.passHash.isEmpty()) {
+  Config cfg = getConfigSnapshot();
+  if (cfg.passHash.isEmpty()) {
     sendJsonError(req, 400, "no password set");
     return;
   }
   JsonObject o = json.as<JsonObject>();
   String pw = o["password"] | "";
-  if (sha256hex(pw) != config.passHash) {
+  if (sha256hex(pw) != cfg.passHash) {
     sendJsonError(req, 401, "wrong password");
     return;
   }
-  g_token = makeToken();
+  String newTok = makeToken();
+  {
+    std::lock_guard<std::mutex> lock(g_portalMutex);
+    g_token = newTok;
+  }
   JsonDocument doc;
-  doc["token"] = g_token;
+  doc["token"] = newTok;
   String out;
   serializeJson(doc, out);
   req->send(200, "application/json", out);
@@ -242,8 +291,15 @@ static void handleHost(AsyncWebServerRequest *req, JsonVariant &json) {
   if (!readMac(req, json, addr))
     return;
   if (wakeNeedsHostAddr()) {
-    wakeSetHostAddr(addr);
-    Serial.printf("[PORTAL] host adapter %s\n", addr.c_str());
+    Config cfg = getConfigSnapshot();
+    if (!addr.equalsIgnoreCase(cfg.hostAddr)) {
+      setHostAddr(addr);
+      {
+        std::lock_guard<std::mutex> lock(g_portalMutex);
+        g_pendingHostSync = true;
+      }
+      Serial.printf("[PORTAL] host adapter %s\n", addr.c_str());
+    }
   }
   req->send(200, "application/json", "{\"ok\":true}");
 }
@@ -269,23 +325,36 @@ static bool g_pairingActive = false;
 static bool g_pairingTimedOut = false;
 
 bool portalIsPairingActive() {
-  if (!g_pairingActive)
-    return false;
-  if ((long)(millis() - g_pairingTimeoutAt) >= 0) {
-    g_pairingActive = false;
-    g_pairingTimedOut = true;
+  bool timedOutNow = false;
+  bool active = false;
+  {
+    std::lock_guard<std::mutex> lock(g_portalMutex);
+    if (!g_pairingActive)
+      return false;
+    if ((long)(millis() - g_pairingTimeoutAt) >= 0) {
+      g_pairingActive = false;
+      g_pairingTimedOut = true;
+      timedOutNow = true;
+    } else {
+      active = true;
+    }
+  }
+  if (timedOutNow) {
 #if !defined(WAKE_BLE)
     btListenerStop();
 #endif
     Serial.println("[PORTAL] pairing listener timed out (60s)");
     return false;
   }
-  return true;
+  return active;
 }
 
 void portalPairingStop() {
-  g_pairingActive = false;
-  g_pairingTimeoutAt = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_portalMutex);
+    g_pairingActive = false;
+    g_pairingTimeoutAt = 0;
+  }
 #if !defined(WAKE_BLE)
   btListenerStop();
 #endif
@@ -303,9 +372,12 @@ static void handleListenerStart(AsyncWebServerRequest *req) {
         "Bluetooth listener disabled while host machine is powered on");
     return;
   }
-  g_pairingActive = true;
-  g_pairingTimedOut = false;
-  g_pairingTimeoutAt = millis() + PAIRING_TIMEOUT_MS;
+  {
+    std::lock_guard<std::mutex> lock(g_portalMutex);
+    g_pairingActive = true;
+    g_pairingTimedOut = false;
+    g_pairingTimeoutAt = millis() + PAIRING_TIMEOUT_MS;
+  }
 #if !defined(WAKE_BLE)
   btListenerStart();
 #endif
@@ -329,8 +401,13 @@ static void handleListenerStatus(AsyncWebServerRequest *req) {
   }
   JsonDocument doc;
   bool active = portalIsPairingActive();
+  bool timedOut = false;
+  {
+    std::lock_guard<std::mutex> lock(g_portalMutex);
+    timedOut = g_pairingTimedOut;
+  }
   doc["active"] = active;
-  doc["timedOut"] = g_pairingTimedOut;
+  doc["timedOut"] = timedOut;
 #if !defined(WAKE_BLE)
   BtListenerResult res = btListenerGetStatus();
   doc["detected"] = res.detected;
@@ -343,7 +420,8 @@ static void handleListenerStatus(AsyncWebServerRequest *req) {
     }
     doc["name"] = name;
     bool already = false;
-    for (const auto &c : config.controllers) {
+    Config cfg = getConfigSnapshot();
+    for (const auto &c : cfg.controllers) {
       if (c.mac.equalsIgnoreCase(res.addr)) {
         already = true;
         break;
@@ -374,7 +452,8 @@ static void handleControllersAdd(AsyncWebServerRequest *req,
     sendJsonError(req, 400, "invalid address");
     return;
   }
-  if (config.controllers.size() >= MAX_CONTROLLERS) {
+  Config cfg = getConfigSnapshot();
+  if (cfg.controllers.size() >= MAX_CONTROLLERS) {
     sendJsonError(req, 400, "controller limit reached (max 8)");
     return;
   }
@@ -450,10 +529,10 @@ static void handleBtSettings(AsyncWebServerRequest *req, JsonVariant &json) {
     sendJsonError(req, 400, "wakeAnyController (boolean) required");
     return;
   }
-  setWakeAnyController(o["wakeAnyController"].as<bool>());
+  bool wakeAny = o["wakeAnyController"].as<bool>();
+  setWakeAnyController(wakeAny);
   wakeUpdateControllers();
-  Serial.printf("[PORTAL] wakeAnyController=%d\n",
-                config.wakeAnyController ? 1 : 0);
+  Serial.printf("[PORTAL] wakeAnyController=%d\n", wakeAny ? 1 : 0);
   req->send(200, "application/json", "{\"ok\":true}");
 }
 
@@ -486,14 +565,15 @@ static void handleBlocklistAdd(AsyncWebServerRequest *req, JsonVariant &json) {
     transport = "ble";
   }
 
+  Config cfg = getConfigSnapshot();
   bool alreadyBlocked = isMacBlocked(mac);
-  if (!alreadyBlocked && config.blocklist.size() >= MAX_BLOCKLIST) {
+  if (!alreadyBlocked && cfg.blocklist.size() >= MAX_BLOCKLIST) {
     sendJsonError(req, 400, "blocklist limit reached (max 16)");
     return;
   }
 
   String histName;
-  for (const auto &e : config.wakeHistory) {
+  for (const auto &e : cfg.wakeHistory) {
     if (e.mac.equalsIgnoreCase(mac)) {
       if (transport.isEmpty()) transport = e.transport;
       if (cod == 0) cod = e.cod;
@@ -503,7 +583,7 @@ static void handleBlocklistAdd(AsyncWebServerRequest *req, JsonVariant &json) {
   }
 
   if (name.isEmpty() && !alreadyBlocked) {
-    for (const auto &c : config.controllers) {
+    for (const auto &c : cfg.controllers) {
       if (c.mac.equalsIgnoreCase(mac) && !isGenericControllerName(c.name)) {
         name = c.name;
         break;
@@ -560,9 +640,9 @@ static void handlePower(AsyncWebServerRequest *req, JsonVariant &json) {
     sendJsonError(req, 400, "gracefulShutdown (boolean) required");
     return;
   }
-  setGracefulShutdown(o["gracefulShutdown"].as<bool>());
-  Serial.printf("[PORTAL] gracefulShutdown=%d\n",
-                config.gracefulShutdown ? 1 : 0);
+  bool graceful = o["gracefulShutdown"].as<bool>();
+  setGracefulShutdown(graceful);
+  Serial.printf("[PORTAL] gracefulShutdown=%d\n", graceful ? 1 : 0);
   req->send(200, "application/json", "{\"ok\":true}");
 }
 
@@ -578,26 +658,58 @@ static void handleNetwork(AsyncWebServerRequest *req, JsonVariant &json) {
     return;
   }
   JsonObject o = json.as<JsonObject>();
+  Config cfg = getConfigSnapshot();
 
-  bool wolEnabled = config.wolEnabled;
-  if (o["wolEnabled"].is<bool>()) {
+  bool oldWol = cfg.wolEnabled;
+  bool oldStandby = cfg.standbyPortal;
+  String oldSsid = cfg.wifiSsid;
+  String oldPass = cfg.wifiPassword;
+  String oldMac = cfg.bc250Mac;
+  String oldHost = cfg.hostname.isEmpty() ? String("bc-awake") : cfg.hostname;
+
+  bool wolEnabled = oldWol;
+  if (!o["wolEnabled"].isUnbound()) {
+    if (!o["wolEnabled"].is<bool>()) {
+      sendJsonError(req, 400, "wolEnabled must be a boolean");
+      return;
+    }
     wolEnabled = o["wolEnabled"].as<bool>();
-    setWolEnabled(wolEnabled);
   }
 
-  String ssid = config.wifiSsid;
-  if (o["wifiSsid"].is<const char *>()) {
+  bool standbyPortal = oldStandby;
+  if (!o["standbyPortal"].isUnbound()) {
+    if (!o["standbyPortal"].is<bool>()) {
+      sendJsonError(req, 400, "standbyPortal must be a boolean");
+      return;
+    }
+    standbyPortal = o["standbyPortal"].as<bool>();
+  }
+
+  String ssid = oldSsid;
+  if (!o["wifiSsid"].isUnbound()) {
+    if (!o["wifiSsid"].is<const char *>()) {
+      sendJsonError(req, 400, "wifiSsid must be a string");
+      return;
+    }
     ssid = o["wifiSsid"].as<String>();
     ssid.trim();
   }
 
-  String pass = config.wifiPassword;
-  if (o["wifiPassword"].is<const char *>()) {
+  String pass = oldPass;
+  if (!o["wifiPassword"].isUnbound()) {
+    if (!o["wifiPassword"].is<const char *>()) {
+      sendJsonError(req, 400, "wifiPassword must be a string");
+      return;
+    }
     pass = o["wifiPassword"].as<String>();
   }
 
-  String mac = config.bc250Mac;
-  if (o["bc250Mac"].is<const char *>()) {
+  String mac = oldMac;
+  if (!o["bc250Mac"].isUnbound()) {
+    if (!o["bc250Mac"].is<const char *>()) {
+      sendJsonError(req, 400, "bc250Mac must be a string");
+      return;
+    }
     mac = o["bc250Mac"].as<String>();
     mac.trim();
     mac.toLowerCase();
@@ -607,8 +719,12 @@ static void handleNetwork(AsyncWebServerRequest *req, JsonVariant &json) {
     }
   }
 
-  String host = config.hostname;
-  if (o["hostname"].is<const char *>()) {
+  String host = oldHost;
+  if (!o["hostname"].isUnbound()) {
+    if (!o["hostname"].is<const char *>()) {
+      sendJsonError(req, 400, "hostname must be a string");
+      return;
+    }
     host = o["hostname"].as<String>();
     host.trim();
     host.toLowerCase();
@@ -623,11 +739,30 @@ static void handleNetwork(AsyncWebServerRequest *req, JsonVariant &json) {
     }
   }
 
+  setWolEnabled(wolEnabled);
+  setStandbyPortal(standbyPortal);
   setWifiConfig(ssid, pass, mac, host);
-  Serial.printf("[PORTAL] network config updated: wolEnabled=%d ssid='%s' "
-                "passLen=%d mac='%s' hostname='%s'\n",
-                wolEnabled, ssid.c_str(), (int)pass.length(), mac.c_str(),
-                host.c_str());
+  Serial.printf("[PORTAL] network config updated: wolEnabled=%d standbyPortal=%d "
+                "ssid='%s' passLen=%d mac='%s' hostname='%s'\n",
+                wolEnabled, standbyPortal, ssid.c_str(), (int)pass.length(),
+                mac.c_str(), host.c_str());
+
+  if (!g_portalSetupMode) {
+    DeferredNetAction action = NET_ACTION_NONE;
+    if (!wolEnabled || ssid.isEmpty()) {
+      action = NET_ACTION_STOP_WIFI;
+    } else if (!oldWol || ssid != oldSsid || pass != oldPass || mac != oldMac ||
+               host != oldHost) {
+      action = NET_ACTION_RECONNECT_WIFI;
+    } else if (oldStandby && !standbyPortal) {
+      action = NET_ACTION_STOP_PORTAL;
+    }
+    if (action != NET_ACTION_NONE) {
+      std::lock_guard<std::mutex> lock(g_portalMutex);
+      g_deferredNetAction = action;
+      g_deferredNetAt = millis() + 800;
+    }
+  }
 
   req->send(200, "application/json", "{\"ok\":true}");
 }
@@ -637,7 +772,8 @@ static void handleFinish(AsyncWebServerRequest *req) {
     sendJsonError(req, 401, "unauthorized");
     return;
   }
-  if (config.passHash.isEmpty()) {
+  Config cfg = getConfigSnapshot();
+  if (cfg.passHash.isEmpty()) {
     sendJsonError(req, 400, "password not set");
     return;
   }
@@ -645,6 +781,7 @@ static void handleFinish(AsyncWebServerRequest *req) {
   setProvisioned(true);
   req->send(200, "application/json", "{\"ok\":true}");
   Serial.println("[PORTAL] setup complete, restarting into normal mode");
+  std::lock_guard<std::mutex> lock(g_portalMutex);
   g_restartAt = millis() + 800;
 }
 
@@ -653,12 +790,50 @@ static void handleReset(AsyncWebServerRequest *req) {
     sendJsonError(req, 401, "unauthorized");
     return;
   }
-  g_token = "";
+  {
+    std::lock_guard<std::mutex> lock(g_portalMutex);
+    g_token = "";
+    g_restartAt = millis() + 800;
+  }
   resetConfig();
   req->send(200, "application/json", "{\"ok\":true}");
   Serial.println(
       "[PORTAL] configuration reset to defaults, restarting into setup mode");
-  g_restartAt = millis() + 800;
+}
+
+static void restoreWakeAfterOtaFailure() {
+  if (isBoardPowered()) return;
+  if (g_portalSetupMode) {
+    wakeSetDiscovery(true);
+  } else {
+    wakeSetConnectable(true);
+  }
+}
+
+bool portalIsOtaActive() {
+  bool stalled = false;
+  {
+    std::lock_guard<std::mutex> lock(g_otaMutex);
+    if (!g_otaActive) return false;
+    if (!g_otaRebootPending &&
+        (long)(millis() - g_otaLastChunkAt) >= (long)OTA_STALL_TIMEOUT_MS) {
+      if (Update.isRunning()) {
+        Update.abort();
+      }
+      g_otaActive = false;
+      g_otaReq = nullptr;
+      g_otaSessionId = 0;
+      g_pendingOtaWakeOp = OTA_WAKE_NONE;
+      stalled = true;
+    } else {
+      return true;
+    }
+  }
+  if (stalled) {
+    Serial.println("[OTA ] upload stalled (30s timeout); aborted and wake resumed");
+    restoreWakeAfterOtaFailure();
+  }
+  return false;
 }
 
 static void handleUpdateResponse(AsyncWebServerRequest *req) {
@@ -666,20 +841,56 @@ static void handleUpdateResponse(AsyncWebServerRequest *req) {
     sendJsonError(req, 401, "unauthorized");
     return;
   }
-  if (isBoardPowered()) {
-    if (Update.isRunning()) {
-      Update.abort();
+
+  bool busyOther = false;
+  bool powered = isBoardPowered();
+  bool failed = false;
+  {
+    std::lock_guard<std::mutex> lock(g_otaMutex);
+    if (g_otaActive && g_otaReq != req) {
+      busyOther = true;
+    } else if (powered) {
+      if (Update.isRunning()) {
+        Update.abort();
+      }
+      g_otaActive = false;
+      g_otaRebootPending = false;
+      g_otaReq = nullptr;
+      g_otaSessionId = 0;
+      g_pendingOtaWakeOp = OTA_WAKE_NONE;
+    } else if (Update.hasError() || !Update.isFinished() || !g_otaActive) {
+      if (Update.isRunning()) {
+        Update.abort();
+      }
+      g_otaActive = false;
+      g_otaRebootPending = false;
+      g_otaReq = nullptr;
+      g_otaSessionId = 0;
+      g_pendingOtaWakeOp = OTA_WAKE_RESTORE;
+      failed = true;
+    } else {
+      g_otaRebootPending = true;
+      g_otaReq = nullptr;
+      g_otaSessionId = 0;
+      g_pendingOtaWakeOp = OTA_WAKE_NONE;
     }
+  }
+
+  if (busyOther) {
+    sendJsonError(req, 409, "firmware update already in progress");
+    return;
+  }
+  if (powered) {
     sendJsonError(req, 409,
                   "Firmware update disabled while host machine is powered on");
     return;
   }
-  if (Update.hasError() || !Update.isFinished()) {
-    Update.abort();
+  if (failed) {
     sendJsonError(req, 500, "firmware update failed");
   } else {
     req->send(200, "application/json", "{\"ok\":true}");
     Serial.println("[OTA ] Firmware update complete! Restarting in 800ms...");
+    std::lock_guard<std::mutex> lock(g_portalMutex);
     g_restartAt = millis() + 800;
   }
 }
@@ -691,34 +902,93 @@ static void handleUpdateUpload(AsyncWebServerRequest *req, String filename,
     return;
 
   if (isBoardPowered()) {
-    if (Update.isRunning()) {
-      Update.abort();
+    std::lock_guard<std::mutex> lock(g_otaMutex);
+    if (g_otaReq == req) {
+      if (Update.isRunning()) {
+        Update.abort();
+      }
+      g_otaActive = false;
+      g_otaRebootPending = false;
+      g_otaReq = nullptr;
+      g_otaSessionId = 0;
+      g_pendingOtaWakeOp = OTA_WAKE_NONE;
     }
     return;
   }
 
-  if (index == 0) {
-    // Suspend Bluetooth discovery to free heap and avoid SPI cache contention
-    wakeSetDiscovery(false);
-    Serial.printf("[OTA ] Starting firmware update: %s\n", filename.c_str());
-    if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
-      Update.printError(Serial);
+  uint32_t activeSid = 0;
+  bool registerDisconnect = false;
+  {
+    std::lock_guard<std::mutex> lock(g_otaMutex);
+    if (index == 0) {
+      if (g_otaActive) {
+        // Reject concurrent upload without disturbing the active session.
+        return;
+      }
+      Serial.printf("[OTA ] Starting firmware update: %s\n", filename.c_str());
+      if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
+        Update.printError(Serial);
+        g_otaActive = false;
+        g_otaRebootPending = false;
+        g_otaReq = nullptr;
+        g_otaSessionId = 0;
+      } else {
+        g_otaActive = true;
+        g_otaRebootPending = false;
+        g_otaLastChunkAt = millis();
+        g_otaReq = req;
+        g_otaSessionId = g_nextOtaSessionId++;
+        if (g_otaSessionId == 0) g_otaSessionId = g_nextOtaSessionId++;
+        activeSid = g_otaSessionId;
+        registerDisconnect = true;
+        // Suspend Bluetooth discovery on loopTask to free heap and avoid SPI cache contention.
+        g_pendingOtaWakeOp = OTA_WAKE_PAUSE;
+      }
+    }
+
+    if (g_otaActive && g_otaReq == req && (index > 0 || registerDisconnect)) {
+      g_otaLastChunkAt = millis();
+      if (!Update.hasError() && len > 0) {
+        if (Update.write(data, len) != len) {
+          Update.printError(Serial);
+        }
+      }
+      if (final) {
+        if (Update.end(true)) {
+          Serial.printf("[OTA ] Firmware update written successfully: %u bytes\n",
+                        (unsigned)(index + len));
+        } else {
+          Update.printError(Serial);
+          g_otaActive = false;
+          g_otaRebootPending = false;
+          g_otaReq = nullptr;
+          g_otaSessionId = 0;
+          g_pendingOtaWakeOp = OTA_WAKE_RESTORE;
+        }
+      }
     }
   }
 
-  if (!Update.hasError()) {
-    if (Update.write(data, len) != len) {
-      Update.printError(Serial);
-    }
-  }
-
-  if (final) {
-    if (Update.end(true)) {
-      Serial.printf("[OTA ] Firmware update written successfully: %u bytes\n",
-                    (unsigned)(index + len));
-    } else {
-      Update.printError(Serial);
-    }
+  if (registerDisconnect) {
+    req->onDisconnect([activeSid]() {
+      bool aborted = false;
+      {
+        std::lock_guard<std::mutex> lock(g_otaMutex);
+        if (g_otaActive && !g_otaRebootPending && g_otaSessionId == activeSid) {
+          if (Update.isRunning()) {
+            Update.abort();
+          }
+          g_otaActive = false;
+          g_otaReq = nullptr;
+          g_otaSessionId = 0;
+          g_pendingOtaWakeOp = OTA_WAKE_RESTORE;
+          aborted = true;
+        }
+      }
+      if (aborted) {
+        Serial.println("[OTA ] client disconnected mid-upload; aborted and wake resumed");
+      }
+    });
   }
 }
 
@@ -793,9 +1063,92 @@ void portalServerBegin() {
   Serial.println("[PORTAL] web server up on port 80");
 }
 
+void portalServerStop() {
+  portalPairingStop();
+  bool otaAborted = false;
+  {
+    std::lock_guard<std::mutex> lock(g_otaMutex);
+    if (!g_otaRebootPending && (g_otaActive || Update.isRunning())) {
+      if (Update.isRunning()) {
+        Update.abort();
+      }
+      g_otaActive = false;
+      g_otaRebootPending = false;
+      g_otaReq = nullptr;
+      g_otaSessionId = 0;
+      g_pendingOtaWakeOp = OTA_WAKE_NONE;
+      otaAborted = true;
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_portalMutex);
+    g_token = "";
+    g_deferredNetAction = NET_ACTION_NONE;
+    g_deferredNetAt = 0;
+    g_pendingHostSync = false;
+  }
+  if (g_serverStarted) {
+    server.end();
+    g_serverStarted = false;
+    Serial.println("[PORTAL] web server stopped");
+  }
+  if (otaAborted) {
+    Serial.println("[OTA ] aborted in-progress upload during portal shutdown");
+    restoreWakeAfterOtaFailure();
+  }
+}
+
 void portalCheckRestart() {
-  if (g_restartAt && (int32_t)(millis() - g_restartAt) >= 0) {
+  unsigned long now = millis();
+  unsigned long restartAt = 0;
+  DeferredNetAction action = NET_ACTION_NONE;
+  bool hostSync = false;
+  {
+    std::lock_guard<std::mutex> lock(g_portalMutex);
+    restartAt = g_restartAt;
+    hostSync = g_pendingHostSync;
+    g_pendingHostSync = false;
+    if (g_deferredNetAction != NET_ACTION_NONE &&
+        (int32_t)(now - g_deferredNetAt) >= 0) {
+      action = g_deferredNetAction;
+      g_deferredNetAction = NET_ACTION_NONE;
+      g_deferredNetAt = 0;
+    }
+  }
+  if (restartAt && (int32_t)(now - restartAt) >= 0) {
     ESP.restart();
+  }
+
+  PendingOtaWakeOp otaWakeOp = OTA_WAKE_NONE;
+  {
+    std::lock_guard<std::mutex> lock(g_otaMutex);
+    otaWakeOp = g_pendingOtaWakeOp;
+    g_pendingOtaWakeOp = OTA_WAKE_NONE;
+  }
+  if (otaWakeOp == OTA_WAKE_PAUSE) {
+    if (!isBoardPowered()) {
+      wakeSetDiscovery(false);
+    }
+  } else if (otaWakeOp == OTA_WAKE_RESTORE) {
+    restoreWakeAfterOtaFailure();
+  }
+
+  if (hostSync && !isBoardPowered()) {
+    Config cfg = getConfigSnapshot();
+    if (!cfg.hostAddr.isEmpty()) {
+      wakeSetHostAddr(cfg.hostAddr);
+    }
+  }
+
+  if (action == NET_ACTION_STOP_PORTAL) {
+    portalServerStop();
+  } else if (action == NET_ACTION_STOP_WIFI) {
+    networkWakeStop();
+  } else if (action == NET_ACTION_RECONNECT_WIFI) {
+    networkWakeStop();
+    if (!isBoardPowered()) {
+      networkWakeBegin(true);
+    }
   }
 }
 
@@ -824,26 +1177,4 @@ void portalBegin() {
 
   portalServerBegin();
   Serial.println("[PORTAL] connect to AP and open http://192.168.4.1");
-}
-
-void portalLoop() {
-  wakeLoop();
-
-  // Button held in setup mode = escape back to normal mode (only useful once
-  // configured; an unconfigured device just re-enters setup).
-  static unsigned long pressStart = 0;
-  static bool wasDown = false;
-  bool down = (digitalRead(BUTTON_SENSE) == LOW);
-  if (down && !wasDown) {
-    pressStart = millis();
-  } else if (down && (millis() - pressStart) >= SETUP_HOLD_MS) {
-    Serial.println("[PORTAL] button held, leaving setup mode");
-    setForceSetup(false);
-    setProvisioned(true);
-    delay(50);
-    ESP.restart();
-  }
-  wasDown = down;
-
-  portalCheckRestart();
 }

@@ -4,11 +4,31 @@
 #include <mutex>
 
 Config config{{},    "", "", "", false,
-              false, "", "", "", "bc-awake", false, false, false, {}, {}};
+              false, false, "", "", "", "bc-awake", false, false, false, {}, {}};
 
 static Preferences prefs;
 static const char *NS = "bc250";
 static std::recursive_mutex g_cfgMutex;
+
+Config getConfigSnapshot() {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
+  return config;
+}
+
+bool isGracefulShutdownEnabled() {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
+  return config.gracefulShutdown;
+}
+
+bool isWolEnabled() {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
+  return config.wolEnabled;
+}
+
+bool isStandbyPortalEnabled() {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
+  return config.standbyPortal;
+}
 
 static String sanitizeName(String s) {
   s.trim();
@@ -182,6 +202,7 @@ void loadConfig() {
   config.passHash = prefs.getString("passHash", "");
   config.forceSetup = prefs.getBool("forceSetup", false);
   config.wolEnabled = prefs.getBool("wolEnabled", false);
+  config.standbyPortal = prefs.getBool("standbyPortal", false);
   config.gracefulShutdown = prefs.getBool("graceful", false);
   config.provisioned = prefs.getBool("provisioned", false);
   config.wakeAnyController = prefs.getBool("wakeAny", false);
@@ -587,6 +608,14 @@ void setWolEnabled(bool enable) {
   prefs.end();
 }
 
+void setStandbyPortal(bool enable) {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
+  config.standbyPortal = enable;
+  prefs.begin(NS, false);
+  prefs.putBool("standbyPortal", enable);
+  prefs.end();
+}
+
 void setGracefulShutdown(bool enable) {
   std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
   config.gracefulShutdown = enable;
@@ -659,6 +688,7 @@ void setHostname(const String &hostname) {
 }
 
 bool isConfigured() {
+  std::lock_guard<std::recursive_mutex> lock(g_cfgMutex);
   if (config.provisioned) {
     return true;
   }
@@ -678,5 +708,5 @@ void resetConfig() {
   prefs.putBool("forceSetup", true);
   prefs.end();
 
-  config = {{}, "", "", "", true, false, "", "", "", "bc-awake", false, false, false, {}, {}};
+  config = {{}, "", "", "", true, false, false, "", "", "", "bc-awake", false, false, false, {}, {}};
 }

@@ -40,6 +40,8 @@ struct BlockedDevice {
 //   yet). forceSetup  - request that the next boot enters the WiFi setup
 //   portal.
 //   wolEnabled  - enable Wake-on-LAN listener over Wi-Fi station mode.
+//   standbyPortal - optional: expose the web portal over Wi-Fi STA while
+//                   in STATE_OFF (default: disabled; NVS key: "standbyPortal").
 //   wifiSsid    - Wi-Fi network SSID to connect to in normal mode.
 //   wifiPassword- Wi-Fi network password (empty for open networks).
 //   bc250Mac    - BC250 Ethernet MAC address for WOL magic packet filtering.
@@ -62,6 +64,7 @@ struct Config {
   String passHash;
   bool forceSetup;
   bool wolEnabled;
+  bool standbyPortal;
   String wifiSsid;
   String wifiPassword;
   String bc250Mac;
@@ -75,6 +78,10 @@ struct Config {
 
 extern Config config;
 
+Config getConfigSnapshot();
+bool isGracefulShutdownEnabled();
+bool isWolEnabled();
+bool isStandbyPortalEnabled();
 void loadConfig();
 
 void setControllers(const std::vector<BoundController> &controllers);
@@ -96,6 +103,7 @@ void setPassHash(const String &hash);
 void setForceSetup(bool force);
 void setProvisioned(bool provisioned);
 void setWolEnabled(bool enable);
+void setStandbyPortal(bool enable);
 void setGracefulShutdown(bool enable);
 void setWakeAnyController(bool enable);
 void setWifiConfig(const String &ssid, const String &password,

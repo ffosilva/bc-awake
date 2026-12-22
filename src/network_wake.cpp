@@ -2,6 +2,7 @@
 
 #include "board.h"
 #include "config.h"
+#include "portal.h"
 #include "version.h"
 #include <WiFi.h>
 #include <WiFiUdp.h>
@@ -11,6 +12,9 @@
 static WiFiUDP udpPort9;
 static WiFiUDP udpPort7;
 static bool udpStarted = false;
+static bool g_networkActive = false;
+static uint8_t g_cachedTargetMac[6] = {0};
+static bool g_cachedTargetMacValid = false;
 
 static volatile bool g_wolSeenEver = false;
 static volatile unsigned long g_wolLastSeen = 0;
@@ -93,6 +97,11 @@ static void stopUdpListeners() {
 }
 
 void networkWakeStop() {
+  g_networkActive = false;
+  g_cachedTargetMacValid = false;
+  if (!isPortalSetupMode()) {
+    portalServerStop();
+  }
   stopUdpListeners();
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
@@ -102,32 +111,39 @@ void networkWakeStop() {
 
 bool networkWakeBegin(bool isOff) {
   cacheDefaultMac();
+  Config cfg = getConfigSnapshot();
 
-  if (!config.wolEnabled) {
+  if (!cfg.wolEnabled) {
     Serial.println("[WOL ] Network wake disabled; Wi-Fi station off");
+    g_networkActive = false;
+    g_cachedTargetMacValid = false;
     WiFi.mode(WIFI_OFF);
     return false;
   }
 
-  if (config.wifiSsid.isEmpty()) {
+  if (cfg.wifiSsid.isEmpty()) {
     Serial.println("[WOL ] Network wake enabled but no Wi-Fi SSID configured");
+    g_networkActive = false;
+    g_cachedTargetMacValid = false;
     WiFi.mode(WIFI_OFF);
     return false;
   }
 
+  g_networkActive = true;
+  g_cachedTargetMacValid = parseMac(cfg.bc250Mac, g_cachedTargetMac);
   WiFi.mode(WIFI_STA);
   esp_wifi_set_max_tx_power((int8_t)AP_TX_POWER);
   WiFi.setAutoReconnect(true);
   const char *host =
-      config.hostname.isEmpty() ? "bc-awake" : config.hostname.c_str();
+      cfg.hostname.isEmpty() ? "bc-awake" : cfg.hostname.c_str();
   WiFi.setHostname(host);
 
   uint8_t targetMac[6];
   memcpy(targetMac, g_defaultMac, 6);
-  if (isOff && !config.bc250Mac.isEmpty() &&
-      parseMac(config.bc250Mac, targetMac)) {
+  if (isOff && !cfg.bc250Mac.isEmpty() && g_cachedTargetMacValid) {
+    memcpy(targetMac, g_cachedTargetMac, 6);
     Serial.printf("[WOL ] Adopting Wi-Fi dongle MAC for STATE_OFF: %s\n",
-                  config.bc250Mac.c_str());
+                  cfg.bc250Mac.c_str());
   } else {
     Serial.printf(
         "[WOL ] Using factory ESP32 MAC: %02x:%02x:%02x:%02x:%02x:%02x\n",
@@ -141,13 +157,13 @@ bool networkWakeBegin(bool isOff) {
   }
 
   Serial.printf("[WOL ] Initializing Wi-Fi station: SSID='%s'%s\n",
-                config.wifiSsid.c_str(),
-                config.wifiPassword.isEmpty() ? " (open network)" : "");
+                cfg.wifiSsid.c_str(),
+                cfg.wifiPassword.isEmpty() ? " (open network)" : "");
 
-  if (config.wifiPassword.isEmpty()) {
-    WiFi.begin(config.wifiSsid.c_str());
+  if (cfg.wifiPassword.isEmpty()) {
+    WiFi.begin(cfg.wifiSsid.c_str());
   } else {
-    WiFi.begin(config.wifiSsid.c_str(), config.wifiPassword.c_str());
+    WiFi.begin(cfg.wifiSsid.c_str(), cfg.wifiPassword.c_str());
   }
   WiFi.setTxPower(AP_TX_POWER);
 
@@ -156,7 +172,7 @@ bool networkWakeBegin(bool isOff) {
 }
 
 void networkWakeLoop() {
-  if (!config.wolEnabled || config.wifiSsid.isEmpty()) {
+  if (!g_networkActive) {
     return;
   }
 
@@ -165,12 +181,20 @@ void networkWakeLoop() {
 
   if (connected && !g_wasConnected) {
     g_wasConnected = true;
-    Serial.printf("[WOL ] Wi-Fi connected! IP: %s\n",
-                  WiFi.localIP().toString().c_str());
+    String ip = WiFi.localIP().toString();
+    Serial.printf("[WOL ] Wi-Fi connected! IP: %s\n", ip.c_str());
     startUdpListeners();
+    if (!isPortalSetupMode() && isStandbyPortalEnabled()) {
+      portalServerBegin();
+      Serial.printf("[PORTAL] standby portal reachable at http://%s\n",
+                    ip.c_str());
+    }
   } else if (!connected && g_wasConnected) {
     g_wasConnected = false;
     Serial.println("[WOL ] Wi-Fi disconnected");
+    if (!isPortalSetupMode()) {
+      portalServerStop();
+    }
     stopUdpListeners();
   }
 
@@ -189,13 +213,12 @@ void networkWakeLoop() {
     startUdpListeners();
   }
 
-  uint8_t targetMac[6];
-  if (!parseMac(config.bc250Mac, targetMac)) {
+  if (!g_cachedTargetMacValid) {
     return;
   }
 
-  if (checkMagicPacket(udpPort9, targetMac) ||
-      checkMagicPacket(udpPort7, targetMac)) {
+  if (checkMagicPacket(udpPort9, g_cachedTargetMac) ||
+      checkMagicPacket(udpPort7, g_cachedTargetMac)) {
     Serial.println("[WOL ] Valid Magic Packet received for BC250!");
     g_wolLastSeen = now;
     g_wolSeenEver = true;

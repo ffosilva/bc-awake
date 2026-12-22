@@ -1,6 +1,7 @@
 #include "wake.h"
 #include "bt_classic.h"
 #include "config.h"
+#include "portal.h"
 
 const char *wakeModeName() {
   return "classic";
@@ -11,45 +12,47 @@ bool wakeNeedsHostAddr() {
 }
 
 bool wakeBegin() {
-  if (!config.wakeAnyController && config.controllers.empty() && config.wakeAddr.isEmpty()) {
+  Config cfg = getConfigSnapshot();
+  if (!cfg.wakeAnyController && cfg.controllers.empty() && cfg.wakeAddr.isEmpty()) {
     Serial.println("[BT  ] controller/host not configured; BT wake disabled "
                    "(hold button 8s while OFF to configure)");
     return false;
   }
-  if (config.hostAddr.isEmpty()) {
+  if (cfg.hostAddr.isEmpty()) {
     Serial.println("[BT  ] host not configured; BT wake disabled");
     return false;
   }
-  if (!btBegin(config.hostAddr)) {
+  if (!btBegin(cfg.hostAddr)) {
     Serial.println("[BT  ] init failed; BT wake disabled");
     return false;
   }
   wakeUpdateControllers();
   Serial.printf("[BT  ] waiting for %d bound controller(s)%s (as host %s)\n",
-                (int)config.controllers.size(),
-                config.wakeAnyController ? " + any paired controller" : "",
-                config.hostAddr.c_str());
+                (int)cfg.controllers.size(),
+                cfg.wakeAnyController ? " + any paired controller" : "",
+                cfg.hostAddr.c_str());
   return true;
 }
 
 void wakeUpdateControllers() {
+  Config cfg = getConfigSnapshot();
   std::vector<String> addrs;
-  for (const auto &c : config.controllers) {
+  for (const auto &c : cfg.controllers) {
     addrs.push_back(c.mac);
   }
-  if (addrs.empty() && !config.wakeAddr.isEmpty()) {
-    addrs.push_back(config.wakeAddr);
+  if (addrs.empty() && !cfg.wakeAddr.isEmpty()) {
+    addrs.push_back(cfg.wakeAddr);
   }
   btSetWakeAddrs(addrs);
   std::vector<String> blocked;
-  for (const auto &b : config.blocklist) {
+  for (const auto &b : cfg.blocklist) {
     blocked.push_back(b.mac);
   }
   btSetBlocklist(blocked);
-  btSetWakeAny(config.wakeAnyController);
+  btSetWakeAny(cfg.wakeAnyController);
   Serial.printf("[BT  ] updated wake controller(s): %d active, %d blocked, wakeAny=%s\n",
                 (int)addrs.size(), (int)blocked.size(),
-                config.wakeAnyController ? "ON" : "OFF");
+                cfg.wakeAnyController ? "ON" : "OFF");
 }
 
 void wakeLoop() {
@@ -70,8 +73,9 @@ bool wakeSeen(unsigned long *lastSeenMs, WakeSource *source) {
 
 void wakeSetDiscovery(bool on) {
   if (on) {
-    if (!config.hostAddr.isEmpty()) {
-      if (btBegin(config.hostAddr)) {
+    Config cfg = getConfigSnapshot();
+    if (!cfg.hostAddr.isEmpty()) {
+      if (btBegin(cfg.hostAddr)) {
         btSetConnectable(true);
         btSetDiscovery(true);
       }
@@ -102,14 +106,14 @@ bool wakeValidMac(const String &mac) {
 }
 
 bool wakeSetHostAddr(const String &hostMac) {
-  if (hostMac != config.hostAddr) {
-    setHostAddr(hostMac);
-    if (btRestart(hostMac)) {
-      btSetConnectable(true);
+  setHostAddr(hostMac);
+  if (btRestart(hostMac)) {
+    wakeUpdateControllers();
+    btSetConnectable(true);
+    if (isPortalSetupMode()) {
       btSetDiscovery(true);
-      return true;
     }
-    return false;
+    return true;
   }
-  return true;
+  return false;
 }

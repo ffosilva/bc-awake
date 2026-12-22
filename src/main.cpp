@@ -57,6 +57,7 @@ static bool          wakeActive        = false;
 static bool          radiosActive      = false;
 static unsigned long wakeInhibitUntil  = 0;      // wakes ignored until this
 static bool          wakeCooldownArmed = false;
+static portMUX_TYPE  wakeCooldownMux   = portMUX_INITIALIZER_UNLOCKED;
 
 // --- Misc timers ---
 static unsigned long bootStart    = 0;
@@ -190,7 +191,7 @@ static void pwrBtnRelease(const char *why) {
 }
 
 static void updatePwrBtn(unsigned long now) {
-  if (!config.gracefulShutdown || state != STATE_ON) {
+  if (!isGracefulShutdownEnabled() || state != STATE_ON) {
     pwrBtnRelease("feature off or board not ON");
     return;
   }
@@ -236,14 +237,19 @@ static void powerOff(const char *reason, unsigned long now) {
   Serial.printf("[ACT ] %s -> powering off\n", reason);
   psuOff();
   pwrBtnRelease("powering off");
+  portENTER_CRITICAL(&wakeCooldownMux);
   wakeInhibitUntil = now + WAKE_WAKE_COOLDOWN_MS;
   wakeCooldownArmed = true;
+  portEXIT_CRITICAL(&wakeCooldownMux);
   setState(STATE_OFF);
 }
 
 void armWakeCooldown(unsigned long durationMs) {
-  wakeInhibitUntil = millis() + durationMs;
+  unsigned long until = millis() + durationMs;
+  portENTER_CRITICAL(&wakeCooldownMux);
+  wakeInhibitUntil = until;
   wakeCooldownArmed = true;
+  portEXIT_CRITICAL(&wakeCooldownMux);
   Serial.printf("[ACT ] wake cooldown armed for %lu ms\n", durationMs);
 }
 
@@ -385,9 +391,10 @@ static void normalBegin() {
   }
   boardSenseChange = millis();
 
+  Config initCfg = getConfigSnapshot();
   Serial.printf("[INIT] state=%s board=%s bound=%s mode=%s\n",
                 stateName(state), boardSenseStable ? "UP" : "DOWN",
-                config.wakeAddr.isEmpty() ? "(none)" : config.wakeAddr.c_str(),
+                initCfg.wakeAddr.isEmpty() ? "(none)" : initCfg.wakeAddr.c_str(),
                 wakeModeName());
 
   // Only start wireless radios if booting in STATE_OFF
@@ -415,7 +422,8 @@ void setup() {
 
   // If the device is not yet provisioned, or if setup was explicitly requested
   // (e.g. 8s button hold while OFF or serial 's' command), start the setup portal.
-  if (!isConfigured() || config.forceSetup) {
+  Config bootCfg = getConfigSnapshot();
+  if (!isConfigured() || bootCfg.forceSetup) {
     g_setupMode = true;
     radiosActive = true;
     initHardware();
@@ -466,11 +474,13 @@ static void normalLoop() {
       Serial.printf("[BTN ] released after %lu ms\n", held);
       if (pressStartedOff && !setupFired && state == STATE_OFF &&
           held < SETUP_HOLD_MS) {
-        if (!g_setupMode) {
+        if (g_setupMode) {
+          Serial.println("[BTN ] tap ignored while in setup mode");
+        } else if (portalIsOtaActive()) {
+          Serial.println("[BTN ] tap ignored while firmware update is in progress");
+        } else {
           portalPairingStop();
           powerOn("short press while OFF", now);
-        } else {
-          Serial.println("[BTN ] tap ignored while in setup mode");
         }
       }
     }
@@ -503,19 +513,40 @@ static void normalLoop() {
   unsigned long wakeLast = 0;
   WakeSource wakeSrc = {};
   bool wakeSeenNow = wakeSeen(&wakeLast, &wakeSrc);
-  bool cooldownActive = (int32_t)(wakeInhibitUntil - now) > 0;
-  bool sightingAfterCooldown = !wakeCooldownArmed || (int32_t)(wakeLast - wakeInhibitUntil) >= 0;
-  if (wakeCooldownArmed && !cooldownActive &&
-      (int32_t)(now - wakeInhibitUntil) > (int32_t)WAKE_PRESENCE_TIMEOUT_MS) {
-    wakeCooldownArmed = false;
+  bool otaActive = portalIsOtaActive();
+  bool pairingActive = portalIsPairingActive();
+
+  unsigned long inhibitUntil = 0;
+  bool cooldownArmed = false;
+  portENTER_CRITICAL(&wakeCooldownMux);
+  if (otaActive) {
+    // Reject any pre-OTA or in-OTA controller sighting if the upload later aborts,
+    // without shortening an already-longer active cooldown (e.g. 15s post-off).
+    unsigned long otaInhibitUntil = now + 50;
+    if (!wakeCooldownArmed || (int32_t)(otaInhibitUntil - wakeInhibitUntil) > 0) {
+      wakeInhibitUntil = otaInhibitUntil;
+      wakeCooldownArmed = true;
+    }
   }
+  inhibitUntil = wakeInhibitUntil;
+  cooldownArmed = wakeCooldownArmed;
+  bool cooldownActive = (int32_t)(inhibitUntil - now) > 0;
+  if (cooldownArmed && !cooldownActive &&
+      (int32_t)(now - inhibitUntil) > (int32_t)WAKE_PRESENCE_TIMEOUT_MS) {
+    wakeCooldownArmed = false;
+    cooldownArmed = false;
+  }
+  portEXIT_CRITICAL(&wakeCooldownMux);
+
+  bool sightingAfterCooldown = !cooldownArmed || (int32_t)(wakeLast - inhibitUntil) >= 0;
   bool wakePresent = wakeSeenNow && (now - wakeLast) < WAKE_PRESENCE_TIMEOUT_MS &&
                      sightingAfterCooldown;
-  bool wakeInhibited = cooldownActive || portalIsPairingActive() || g_setupMode;
+  bool wakeInhibited = cooldownActive || pairingActive || otaActive || g_setupMode;
   if (state == STATE_OFF && wakePresent && !wakeInhibited) {
     if (wakeSrc.mac[0] != '\0') {
       String label;
-      for (const auto &c : config.controllers) {
+      Config cfg = getConfigSnapshot();
+      for (const auto &c : cfg.controllers) {
         if (c.mac.equalsIgnoreCase(wakeSrc.mac) &&
             !isGenericControllerName(c.name)) {
           label = c.name;
@@ -535,11 +566,11 @@ static void normalLoop() {
   }
 
   // --- Network Wake-on-LAN ---
-  if (!g_setupMode) {
+  if (!g_setupMode && state == STATE_OFF) {
     networkWakeLoop();
     unsigned long wolLast = 0;
     bool wolPresent = networkWakeSeen(&wolLast);
-    if (state == STATE_OFF && wolPresent && !wakeInhibited) {
+    if (wolPresent && !wakeInhibited) {
       powerOn("WOL magic packet", now);
     }
   }
@@ -578,13 +609,15 @@ static void normalLoop() {
   // --- Heartbeat ---
   if (now - lastHeartbeat >= HEARTBEAT_MS) {
     lastHeartbeat = now;
+    bool graceful = isGracefulShutdownEnabled();
+    bool wol = isWolEnabled();
     Serial.printf("[HB  ] state=%s board=%s btn=%s pwrbtn=%s wake=%s wol=%s | sense: %umV (%s)\n",
                   stateName(state),
                   boardSenseStable ? "UP" : "DOWN",
                   buttonStable ? "down" : "up",
-                  !config.gracefulShutdown ? "off" : (pwrBtnDriven ? "low" : "idle"),
+                  !graceful ? "off" : (pwrBtnDriven ? "low" : "idle"),
                   wakePresent ? "present" : "absent",
-                  config.wolEnabled ? (networkWakeIsConnected() ? networkWakeIp().c_str() : "connecting") : "off",
+                  wol ? (networkWakeIsConnected() ? networkWakeIp().c_str() : "connecting") : "off",
                   senseMv, boardRaw ? "high" : "low");
   }
 
