@@ -4,6 +4,7 @@
 #include "config.h"
 #include "portal.h"
 #include "version.h"
+#include <ESPmDNS.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <esp_mac.h>
@@ -12,6 +13,7 @@
 static WiFiUDP udpPort9;
 static WiFiUDP udpPort7;
 static bool udpStarted = false;
+static bool g_mdnsStarted = false;
 static bool g_networkActive = false;
 static uint8_t g_cachedTargetMac[6] = {0};
 static bool g_cachedTargetMacValid = false;
@@ -96,9 +98,38 @@ static void stopUdpListeners() {
   Serial.println("[WOL ] UDP listeners stopped");
 }
 
+static void stopMdns() {
+  if (!g_mdnsStarted)
+    return;
+  MDNS.end();
+  g_mdnsStarted = false;
+  Serial.println("[MDNS] Responder stopped");
+}
+
+static void startMdns() {
+  stopMdns();
+  Config cfg = getConfigSnapshot();
+  const char *host =
+      cfg.hostname.isEmpty() ? "bc-awake" : cfg.hostname.c_str();
+  if (MDNS.begin(host)) {
+    if (!MDNS.addService("http", "tcp", 80)) {
+      Serial.println("[MDNS] Warning: failed to register _http._tcp service");
+    }
+    g_mdnsStarted = true;
+    Serial.printf("[MDNS] Responding at http://%s.local\n", host);
+  } else {
+    MDNS.end();
+    Serial.printf("[MDNS] Warning: failed to start responder for '%s.local'\n",
+                  host);
+  }
+}
+
+void networkWakeStopMdns() { stopMdns(); }
+
 void networkWakeStop() {
   g_networkActive = false;
   g_cachedTargetMacValid = false;
+  stopMdns();
   if (!isPortalSetupMode()) {
     portalServerStop();
   }
@@ -110,6 +141,7 @@ void networkWakeStop() {
 }
 
 bool networkWakeBegin(bool isOff) {
+  stopMdns();
   cacheDefaultMac();
   Config cfg = getConfigSnapshot();
 
@@ -186,12 +218,14 @@ void networkWakeLoop() {
     startUdpListeners();
     if (!isPortalSetupMode() && isStandbyPortalEnabled()) {
       portalServerBegin();
+      startMdns();
       Serial.printf("[PORTAL] standby portal reachable at http://%s\n",
                     ip.c_str());
     }
   } else if (!connected && g_wasConnected) {
     g_wasConnected = false;
     Serial.println("[WOL ] Wi-Fi disconnected");
+    stopMdns();
     if (!isPortalSetupMode()) {
       portalServerStop();
     }

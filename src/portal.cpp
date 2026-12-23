@@ -1439,6 +1439,7 @@ void portalCheckRestart() {
   }
 
   if (action == NET_ACTION_STOP_PORTAL) {
+    networkWakeStopMdns();
     portalServerStop();
   } else if (action == NET_ACTION_STOP_WIFI) {
     networkWakeStop();

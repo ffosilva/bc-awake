@@ -676,7 +676,8 @@
           <label for="device-hostname">Device Hostname</label>
           <input id="device-hostname" placeholder="bc-awake" maxlength="32" autocomplete="off" autocapitalize="off" />
           <div class="help" style="margin-top:6px;font-size:11px">
-            Network DHCP hostname for your router. 1–32 lowercase letters, numbers, and hyphens.
+            DHCP hostname for your router and mDNS address (<code>http://&lt;hostname&gt;.local</code> when the standby
+            web portal is enabled). 1–32 lowercase letters, numbers, and hyphens.
           </div>
 
           <label for="wifi-ssid" style="margin-top:10px">Wi-Fi Network (SSID)</label>
@@ -706,9 +707,10 @@
             <span><b>Allow web portal on Wi-Fi while off</b></span>
           </label>
           <div class="help" style="margin-top:4px;font-size:11px">
-            When enabled, this portal stays reachable by IP address on your Wi-Fi network while the BC250 is turned off
-            (plain HTTP on your LAN; no mDNS). Wi-Fi and Bluetooth still turn off completely when the BC250 powers on.
-            Note: while off, your router assigns the IP under the BC250 Ethernet MAC above.
+            When enabled, this portal stays reachable via mDNS (<code>http://&lt;hostname&gt;.local</code>) and by IP
+            address on your Wi-Fi network while the BC250 is turned off (plain HTTP on your LAN). Wi-Fi, mDNS, and
+            Bluetooth still turn off completely when the BC250 powers on. Note: while off, your router assigns the IP
+            under the BC250 Ethernet MAC above (use the IP directly if your device or network blocks mDNS).
           </div>
         </div>
         <button id="btn-save-wol" class="secondary" style="margin-top:12px">Save Network Settings</button>

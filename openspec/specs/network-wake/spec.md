@@ -6,7 +6,7 @@ Provides Wi-Fi station connectivity and Wake-on-LAN (WOL) magic packet intercept
 ## Requirements
 
 ### Requirement: Wi-Fi Station Management for Network Wake
-The system SHALL manage Wi-Fi station (STA) connectivity exclusively in STATE_OFF when network wake is enabled, applying target Wi-Fi TX power limits before connection initiation and assigning the configured station MAC address, optionally hosting the standby web portal on port 80 when `standbyPortal` is enabled while connected in STATE_OFF, and tearing down any active web server and station connection before host power-on or running states.
+The system SHALL manage Wi-Fi station (STA) connectivity exclusively in STATE_OFF when network wake is enabled, applying target Wi-Fi TX power limits before connection initiation and assigning the configured station MAC address, optionally hosting the standby web portal on port 80 with mDNS advertisement when `standbyPortal` is enabled while connected in STATE_OFF, and stopping mDNS, any active web server, and station connectivity before host power-on or running states.
 
 #### Scenario: Network wake enabled with configured Wi-Fi credentials
 - **WHEN** the system enters normal operation mode in STATE_OFF with wolEnabled set to true and a non-empty wifiSsid configured
@@ -14,11 +14,11 @@ The system SHALL manage Wi-Fi station (STA) connectivity exclusively in STATE_OF
 
 #### Scenario: Standby web portal enabled when Wi-Fi connects
 - **WHEN** Wi-Fi station mode connects in STATE_OFF during normal operation mode and standbyPortal is true
-- **THEN** the system starts the HTTP web portal on port 80 accessible by the assigned station IP address without starting mDNS advertisement
+- **THEN** the system starts the HTTP web portal on port 80 accessible by the assigned station IP address and starts mDNS advertisement for `<hostname>.local` (defaulting to `bc-awake.local`) and `_http._tcp` on port 80, continuing IP portal access and WOL magic packet listening normally if mDNS initialization fails
 
 #### Scenario: Standby web portal disabled when Wi-Fi connects
 - **WHEN** Wi-Fi station mode connects in STATE_OFF during normal operation mode and standbyPortal is false
-- **THEN** the system does not start the HTTP web server and operates strictly as a headless WOL listener
+- **THEN** the system does not start the HTTP web server or mDNS advertisement and operates strictly as a headless WOL listener
 
 #### Scenario: Connecting to an open passwordless network
 - **WHEN** the system initiates a Wi-Fi station connection with wolEnabled set to true and wifiPassword is empty
@@ -30,7 +30,7 @@ The system SHALL manage Wi-Fi station (STA) connectivity exclusively in STATE_OF
 
 #### Scenario: Wi-Fi connection lost in normal mode
 - **WHEN** an established Wi-Fi station connection drops while the system is running in STATE_OFF
-- **THEN** the system stops any active standby web server and clears the temporary in-memory session token while preserving persistent NVS session hashes before periodically attempting non-blocking reconnection in the background without obstructing button sense or Bluetooth loops
+- **THEN** the system stops any active mDNS responder and standby web server and clears the temporary in-memory session token while preserving persistent NVS session hashes before periodically attempting non-blocking reconnection in the background without obstructing button sense or Bluetooth loops
 
 #### Scenario: Wi-Fi fallback SoftAP activates while host is powered on
 - **WHEN** the host is in STATE_BOOTING or STATE_ON
@@ -38,7 +38,7 @@ The system SHALL manage Wi-Fi station (STA) connectivity exclusively in STATE_OF
 
 #### Scenario: Power state transitions to booting or on
 - **WHEN** the system transitions from STATE_OFF to STATE_BOOTING or STATE_ON
-- **THEN** the system immediately stops any active standby web server, pairing session, or OTA upload, clears the temporary in-memory session token while preserving persistent NVS session hashes, disconnects Wi-Fi, stops UDP listeners, and powers down the Wi-Fi radio without initiating reconnection or deferring MAC address swapping
+- **THEN** the system immediately stops any active mDNS responder, standby web server, pairing session, or OTA upload, clears the temporary in-memory session token while preserving persistent NVS session hashes, disconnects Wi-Fi, stops UDP listeners, and powers down the Wi-Fi radio without initiating reconnection or deferring MAC address swapping
 
 #### Scenario: Host boot aborts or times out before reaching STATE_ON
 - **WHEN** the system transitions from STATE_BOOTING back to STATE_OFF due to watchdog timeout or cancellation
@@ -50,7 +50,7 @@ The system SHALL manage Wi-Fi station (STA) connectivity exclusively in STATE_OF
 
 #### Scenario: Live network reconfiguration from standby portal
 - **WHEN** network settings are saved via the standby portal while in STATE_OFF
-- **THEN** the system returns HTTP 200 first and applies the change asynchronously without rebooting Bluetooth, stopping only the web server if standbyPortal was unchecked, stopping Wi-Fi if Wake-on-LAN was disabled or SSID cleared, or reconnecting Wi-Fi if SSID, password, MAC, or hostname changed
+- **THEN** the system returns HTTP 200 first and applies the change asynchronously without rebooting Bluetooth, stopping both the mDNS responder and web server while keeping Wi-Fi and WOL active if only standbyPortal was unchecked, stopping mDNS, the web server, and Wi-Fi if Wake-on-LAN was disabled or SSID cleared, or stopping mDNS and reconnecting Wi-Fi (re-advertising mDNS under the updated hostname once reconnected if standbyPortal remains enabled) if SSID, password, MAC, or hostname changed
 
 ### Requirement: Wake-on-LAN Magic Packet Detection
 The system SHALL inspect incoming UDP datagrams on WOL ports while in STATE_OFF and trigger a power-on sequence upon receiving a valid magic packet targeting the configured BC250 Ethernet MAC address, but SHALL ignore magic packets while setup mode or an active OTA firmware update is active.
